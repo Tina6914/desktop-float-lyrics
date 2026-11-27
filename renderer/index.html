@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <title>桌面悬浮歌词</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="card" id="card">
+    <div class="head">
+      <div class="lyric-block">
+        <div class="track-title" id="trackTitle">等待播放</div>
+        <div class="track-artist" id="trackArtist">暂无播放内容</div>
+      </div>
+      <button class="hide-btn" id="hideBtn" title="隐藏到托盘">✕</button>
+    </div>
+
+    <div class="lyric-lines" id="lyricLines">
+      <div class="lyric-placeholder">暂无歌词</div>
+    </div>
+
+    <div class="foot">
+      <span class="time" id="timeText">00:00 / 00:00</span>
+      <div class="foot-right">
+        <button class="identify-btn" id="identifyBtn" title="为当前歌曲生成歌词">识别</button>
+        <span class="badge" id="statusBadge">未播放</span>
+      </div>
+    </div>
+
+    <div class="progress-track">
+      <div class="progress-fill" id="progressFill"></div>
+    </div>
+  </div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>

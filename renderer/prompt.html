@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <title>对齐歌词</title>
+  <link rel="stylesheet" href="prompt.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="titlebar">
+      <div class="title" id="windowTitle">对齐歌词</div>
+      <button class="close-btn" id="closeBtn" title="关闭">✕</button>
+    </header>
+
+    <section class="view" id="confirmView">
+      <p class="question">是否为本曲生成对齐歌词？</p>
+      <div class="track-line" id="confirmTrack">—</div>
+      <div class="path-line" id="confirmPath"></div>
+      <div class="actions">
+        <button class="btn ghost" id="btnNo">否</button>
+        <button class="btn ghost" id="btnLyricsOnly">仅获取歌词</button>
+        <button class="btn primary" id="btnYes">是</button>
+      </div>
+      <p class="hint">「否」不做任何处理；「仅获取歌词」只执行歌词搜索与清洗，跳过人声分离、ASR 和对齐；「是」执行完整流程（搜索 → 人声分离 → ASR → 对齐）。</p>
+    </section>
+
+    <section class="view" id="importView" hidden>
+      <div class="meta" id="importMeta">—</div>
+      <div class="panes">
+        <div class="pane">
+          <div class="pane-title">ASR 原始识别（仅供参考）</div>
+          <pre class="asr-text" id="asrText"></pre>
+        </div>
+        <div class="pane">
+          <div class="pane-title">
+            手动导入歌词单元
+            <span class="pane-sub">主音轨 [00:00:00.00] 文本　/　副音轨 [00:00:01.00] 文本 [00:00:04.00]　/　空行分组</span>
+          </div>
+          <textarea class="import-text" id="importText" spellcheck="false" placeholder="主音轨 [00:00:00.00] 第一句歌词&#10;副音轨 [00:00:02.00] 和声句 [00:00:05.00]&#10;&#10;副音轨 [00:00:06.00] 纯副音轨组 [00:00:08.00]"></textarea>
+        </div>
+      </div>
+      <div class="errors" id="errors"></div>
+      <div class="actions">
+        <button class="btn ghost" id="btnCancel">取消（不保存）</button>
+        <button class="btn primary" id="btnSubmit">提交导入</button>
+      </div>
+    </section>
+  </div>
+
+  <script src="prompt.js"></script>
+</body>
+</html>

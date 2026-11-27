@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.electron-cache/
+.screenshots/
+.test-media/
+.probe/
+__pycache__/
+*.log
+.DS_Store
+Thumbs.db

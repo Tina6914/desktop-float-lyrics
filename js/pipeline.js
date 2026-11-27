@@ -1,0 +1,656 @@
+'use strict';
+
+/**
+ * 阶段 2 流水线调度器
+ *
+ * 职责：
+ * - SMTC 切歌 -> 曲库匹配 -> 确认弹窗
+ * - spawn Python worker，负责 search / separate / transcribe / verify（全程后台，不阻塞 UI）
+ * - 收到 ASR + 歌词后做字粒度对齐与句数校验
+ * - 句数不一致时弹手动导入，提交后覆盖结果
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
+const readline = require('node:readline');
+
+const aligner = require('./aligner');
+const importer = require('./importer');
+
+const STATE = {
+  IDLE: 'idle',
+  CONFIRM: 'confirm',
+  RUNNING: 'running',
+  NEED_IMPORT: 'need-import',
+  DONE: 'done',
+  FAILED: 'failed',
+};
+
+const STAGE_TEXT = {
+  search: '歌词搜索中',
+  separate: '人声分离中',
+  transcribe: 'ASR 识别中',
+  verify: '歌词校验中',
+  done: '识别完成',
+};
+
+const FAIL_RESET_MS = 4000;
+const SEARCH_ONLY_TIMEOUT_MS = 3 * 60 * 1000;
+const FULL_TIMEOUT_MS = 30 * 60 * 1000;
+
+class PipelineManager {
+  /**
+   * @param {object} deps
+   * @param {string} deps.userDataDir
+   * @param {object} deps.settings SettingsStore
+   * @param {object} deps.library LibraryIndex
+   * @param {(payload:object)=>void} deps.onLyrics 歌词单元推送
+   * @param {(state:object)=>void} deps.onStatus 状态推送
+   * @param {(mode:string,data:object)=>void} deps.openPrompt 打开弹窗
+   * @param {()=>void} deps.closePrompt 关闭弹窗
+   */
+  constructor(deps) {
+    this.deps = deps;
+    this.state = STATE.IDLE;
+    this.message = '';
+    this.stage = '';
+    this.percent = 0;
+    this.currentTrack = null;
+    this.currentEntry = null;
+    this.lastHandledKey = '';
+    this.confirmAccepted = null;
+    this.pendingImport = null;
+    this.worker = null;
+    this.workerReader = null;
+    this.pendingRequestId = null;
+    this.requestSeq = 1;
+    this.hardTimeout = null;
+    this.failResetTimer = null;
+
+    this.cacheDir = path.join(deps.userDataDir, 'cache');
+    this.modelDir = path.join(deps.userDataDir, 'models');
+    this.logDir = path.join(deps.userDataDir, 'logs');
+    fs.mkdirSync(this.cacheDir, { recursive: true });
+    fs.mkdirSync(this.modelDir, { recursive: true });
+    fs.mkdirSync(this.logDir, { recursive: true });
+    this.logPath = path.join(this.logDir, 'pipeline.log');
+  }
+
+  /* ---------------- 日志 ---------------- */
+
+  log(level, message) {
+    const line = `[${new Date().toISOString()}] [${level}] ${message}`;
+    if (level === 'error') console.error('[pipeline]', message);
+    else console.log('[pipeline]', message);
+    try {
+      fs.appendFileSync(this.logPath, line + '\n', 'utf8');
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  /* ---------------- 对外状态 ---------------- */
+
+  snapshot() {
+    return {
+      state: this.state,
+      stage: this.stage,
+      stageText: STAGE_TEXT[this.stage] || '',
+      message: this.message,
+      percent: Number(this.percent.toFixed ? this.percent.toFixed(3) : this.percent),
+      track: this.currentTrack,
+      enabled: !!this.deps.settings.get('autoPipeline'),
+      busy: this.isBusy(),
+    };
+  }
+
+  /** 任务是否占用中（运行 / 等待确认 / 等待手动导入） */
+  isBusy() {
+    return this.state === STATE.RUNNING || this.state === STATE.CONFIRM || this.state === STATE.NEED_IMPORT;
+  }
+
+  _setState(next, message, extra = {}) {
+    this.state = next;
+    this.message = message || '';
+    if (extra.stage !== undefined) this.stage = extra.stage;
+    if (extra.percent !== undefined) this.percent = extra.percent;
+    this.deps.onStatus(this.snapshot());
+  }
+
+  /* ---------------- 触发 ---------------- */
+
+  /**
+   * 终止当前未完成任务，清空旧状态与旧歌词
+   */
+  abortCurrent(reason) {
+    clearTimeout(this.failResetTimer);
+    this.failResetTimer = null;
+    const hadWork = this.isBusy() || this.pendingRequestId !== null || this.worker !== null;
+    this._clearRunTimers();
+    this.pendingImport = null;
+    this.currentEntry = null;
+    this.currentOutDir = null;
+    this.currentTrack = null;
+    this.currentLyrics = null;
+    this.lastPayload = null;
+    this.lastAligned = null;
+    if (this.worker) {
+      try {
+        this.worker.kill();
+      } catch (_) {
+        /* ignore */
+      }
+      this.worker = null;
+      this.workerReader = null;
+    }
+    if (hadWork) this.log('info', `已终止上一任务：${reason}`);
+    this._setState(STATE.IDLE, '');
+    try {
+      this.deps.closePrompt();
+    } catch (_) {
+      /* ignore */
+    }
+    this._pushLyrics(null);
+  }
+
+  /**
+   * SMTC 切歌时调用
+   * @param {{title:string, artist:string, durationMs?:number, key:string}} track
+   */
+  handleTrack(track) {
+    if (!track || !track.title) return;
+    if (track.key && track.key === this.lastHandledKey) return;
+
+    this.abortCurrent('切歌');
+    if (!this.deps.settings.get('autoPipeline')) return;
+
+    const { best } = this.deps.library.match({ title: track.title, artist: track.artist });
+    if (!best) {
+      this.log('info', `曲库未命中：${track.title} - ${track.artist || '未知歌手'}`);
+      return;
+    }
+    if (best.score < 0.55) {
+      this.log('info', `曲库匹配分数过低（${best.score}），忽略：${best.fileName}`);
+      return;
+    }
+
+    this.lastHandledKey = track.key || '';
+    this.requestConfirm({
+      title: best.title || track.title,
+      artist: best.artist || track.artist || '',
+      durationMs: track.durationMs || 0,
+      audioPath: best.filePath,
+      matchScore: best.score,
+    });
+  }
+
+  /** 手动触发（托盘/悬浮窗按钮），忽略自动开关，同样先弹确认 */
+  triggerManual(track) {
+    if (this.isBusy()) {
+      this.log('warn', `手动触发被忽略：当前任务进行中（${this.state}）`);
+      return false;
+    }
+    if (!track || !track.title) {
+      this.log('warn', '手动触发失败：当前没有播放中的曲目');
+      return false;
+    }
+    this.abortCurrent('手动重新识别');
+    const { best, candidates } = this.deps.library.match({ title: track.title, artist: track.artist });
+    if (!best) {
+      this.log('warn', `手动触发：曲库未命中 ${track.title} - ${track.artist}`);
+      if (candidates.length) this.log('info', `最接近项：${candidates[0].fileName}（${candidates[0].score}）`);
+      return false;
+    }
+    this.lastHandledKey = track.key || '';
+    this.requestConfirm({
+      title: best.title || track.title,
+      artist: best.artist || track.artist || '',
+      durationMs: track.durationMs || 0,
+      audioPath: best.filePath,
+      matchScore: best.score,
+    });
+    return true;
+  }
+
+  requestConfirm(entry) {
+    this.currentTrack = { title: entry.title, artist: entry.artist, durationMs: entry.durationMs };
+    this.currentEntry = entry;
+
+    if (process.env.PIPELINE_AUTO_CONFIRM === '1') {
+      this.log('info', `PIPELINE_AUTO_CONFIRM=1，自动确认：${entry.title}`);
+      const autoMode = process.env.PIPELINE_AUTO_MODE === 'lyrics-only' ? 'lyrics-only' : 'full';
+      this._run(entry, autoMode);
+      return;
+    }
+
+    this._setState(STATE.CONFIRM, `是否为本曲生成对齐歌词？（${entry.title}）`, { stage: '', percent: 0 });
+    this.log('info', `弹出确认：${entry.title} - ${entry.artist} -> ${entry.audioPath}（匹配分 ${entry.matchScore}）`);
+    this.deps.openPrompt('confirm', {
+      title: entry.title,
+      artist: entry.artist,
+      audioPath: entry.audioPath,
+      durationMs: entry.durationMs,
+      matchScore: entry.matchScore,
+    });
+  }
+
+  /**
+   * 处理确认弹窗的三个选项：no / lyrics-only / full
+   */
+  confirmAnswer(answer) {
+    if (this.state !== STATE.CONFIRM || !this.currentEntry) return;
+
+    const mode = answer === true ? 'full' : answer === 'lyrics-only' ? 'lyrics-only' : answer === 'full' ? 'full' : 'no';
+    const entry = this.currentEntry;
+    this.currentEntry = null;
+
+    if (mode === 'no') {
+      this.log('info', `用户选择「否」，跳过：${entry.title}`);
+      this._setState(STATE.IDLE, '', { stage: '', percent: 0 });
+      this.deps.closePrompt();
+      return;
+    }
+
+    if (mode === 'lyrics-only') {
+      this.log('info', `用户选择「仅获取歌词」，跳过分离/ASR/对齐：${entry.title}`);
+      this._setState(STATE.RUNNING, '仅获取歌词：搜索中…', { stage: 'search', percent: 0.02 });
+      this.deps.closePrompt();
+      this._run(entry, 'lyrics-only');
+      return;
+    }
+
+    // 先切状态再关闭弹窗，避免 closed 回调把状态误判为「否」
+    this.log('info', `用户选择「是」，开始处理：${entry.title}`);
+    this._setState(STATE.RUNNING, '准备启动流水线…', { stage: 'search', percent: 0.02 });
+    this.deps.closePrompt();
+    this._run(entry, 'full');
+  }
+
+  /* ---------------- Worker ---------------- */
+
+  _pythonBin() {
+    return this.deps.settings.get('pythonPath') || process.env.PYTHON || 'python';
+  }
+
+  _workerScript() {
+    if (this.deps.app.isPackaged) {
+      return path.join(process.resourcesPath, 'scripts', 'pipeline', 'worker.py');
+    }
+    return path.join(this.deps.appRoot, 'scripts', 'pipeline', 'worker.py');
+  }
+
+  _ensureWorker() {
+    if (this.worker && !this.worker.killed) return true;
+    const script = this._workerScript();
+    if (!fs.existsSync(script)) {
+      this.log('error', `找不到 worker 脚本：${script}`);
+      return false;
+    }
+    const env = Object.assign({}, process.env, {
+      HF_HOME: path.join(this.modelDir, 'huggingface'),
+      TORCH_HOME: path.join(this.modelDir, 'torch'),
+      HF_ENDPOINT: 'https://hf-mirror.com',
+      HF_HUB_DISABLE_XET: '1',
+      HF_HUB_DISABLE_SYMLINKS_WARNING: '1',
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUTF8: '1',
+    });
+    const proc = spawn(this._pythonBin(), ['-u', script], {
+      windowsHide: true,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.worker = proc;
+    this.log('info', `worker 已启动：pid=${proc.pid} script=${script}`);
+    proc.on('spawn', () => this.log('info', `worker spawn 事件，pid=${proc.pid}`));
+    proc.stdin.on('error', (err) => this.log('error', `worker stdin 异常：${err.message}`));
+    this.workerReader = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
+    this.workerReader.on('line', (line) => this._onWorkerLine(line));
+    proc.stderr.on('data', (chunk) => {
+      const text = chunk.toString('utf8').trim();
+      if (text) this.log('debug', text.split('\n').slice(-3).join(' | '));
+    });
+    proc.on('error', (err) => this.log('error', `worker 启动失败：${err.message}`));
+    proc.on('exit', (code) => {
+      this.log('warn', `worker 退出 code=${code}`);
+      const wasCurrent = this.worker === proc;
+      if (wasCurrent) this.worker = null;
+      // 仅当前 worker 异常退出才判定任务失败；切歌时被终止的旧 worker 不得影响新任务
+      if (wasCurrent && this.pendingRequestId !== null) {
+        this._failRun(`worker 异常退出（code=${code}）`);
+      }
+    });
+    // 等待到模型加载等长任务，不设短超时
+    return true;
+  }
+
+  _onWorkerLine(line) {
+    const text = (line || '').trim();
+    if (!text) return;
+    let msg;
+    try {
+      msg = JSON.parse(text);
+    } catch (_) {
+      this.log('debug', `worker 非 JSON 输出：${text.slice(0, 200)}`);
+      return;
+    }
+    if (msg.id !== undefined && this.pendingRequestId !== null && msg.id !== this.pendingRequestId) return;
+
+    if (msg.type === 'stage') {
+      const stage = msg.stage || '';
+      this._setState(STATE.RUNNING, msg.message || STAGE_TEXT[stage] || '处理中', { stage, percent: msg.percent ?? this.percent });
+      return;
+    }
+    if (msg.type === 'log') {
+      this.log(msg.level || 'info', msg.message || '');
+      return;
+    }
+    if (msg.type === 'result') {
+      this._finishRun(msg.payload);
+      return;
+    }
+    if (msg.type === 'error') {
+      this._failRun(msg.message || 'worker 返回错误');
+    }
+  }
+
+  _run(entry, mode = 'full') {
+    this.currentEntry = entry;
+    this.currentTrack = { title: entry.title, artist: entry.artist, durationMs: entry.durationMs };
+    this._setState(STATE.RUNNING, '启动后台流水线…', { stage: 'search', percent: 0.02 });
+
+    if (!this._ensureWorker()) {
+      this._failRun('Python worker 不可用，请检查 Python 与依赖安装');
+      return;
+    }
+
+    const reqId = this.requestSeq++;
+    this.pendingRequestId = reqId;
+    const hash = crypto.createHash('sha1').update(`${entry.audioPath}|${entry.title}|${entry.artist}`).digest('hex').slice(0, 16);
+    const outDir = path.join(this.cacheDir, hash);
+    fs.mkdirSync(outDir, { recursive: true });
+    this.currentOutDir = outDir;
+
+    const request = {
+      id: reqId,
+      cmd: 'run',
+      mode: mode === 'lyrics-only' ? 'search-only' : 'full',
+      audioPath: entry.audioPath,
+      title: entry.title,
+      artist: entry.artist,
+      durationMs: entry.durationMs || 0,
+      outDir,
+      cacheDir: this.modelDir,
+      model: this.deps.settings.get('whisperModel') || 'small',
+      separate: this.deps.settings.get('separateVocals') !== false,
+      similarityThreshold: this.deps.settings.get('lyricsSimilarityThreshold') || 0.35,
+    };
+
+    this.log('info', `启动流水线 #${reqId}：${entry.title} - ${entry.artist}，模式=${request.mode}，模型=${request.model}，分离=${request.separate}`);
+    try {
+      this.worker.stdin.write(JSON.stringify(request) + '\n', 'utf8');
+      this.log('info', `请求已写入 worker（#${reqId}）`);
+    } catch (err) {
+      this._failRun(`写入 worker 失败：${err.message}`);
+      return;
+    }
+
+    const timeoutMs = request.mode === 'search-only' ? SEARCH_ONLY_TIMEOUT_MS : FULL_TIMEOUT_MS;
+    clearTimeout(this.hardTimeout);
+    this.hardTimeout = setTimeout(() => {
+      const minutes = Math.round(timeoutMs / 60000);
+      this.log('error', `流水线超时（${minutes} 分钟），终止 worker`);
+      this._killWorker();
+      this._failRun(`流水线超时（${minutes} 分钟）`);
+    }, timeoutMs);
+  }
+
+  _killWorker() {
+    if (this.worker) {
+      try {
+        this.worker.kill();
+      } catch (_) {
+        /* ignore */
+      }
+      this.worker = null;
+    }
+  }
+
+  _clearRunTimers() {
+    clearTimeout(this.hardTimeout);
+    this.hardTimeout = null;
+    this.pendingRequestId = null;
+  }
+
+  _failRun(message) {
+    this._clearRunTimers();
+    this.log('error', `流水线失败：${message}`);
+    this._setState(STATE.FAILED, message, { stage: '', percent: 0 });
+    clearTimeout(this.failResetTimer);
+    this.failResetTimer = setTimeout(() => {
+      this.failResetTimer = null;
+      if (this.state === STATE.FAILED) this._setState(STATE.IDLE, '');
+    }, FAIL_RESET_MS);
+  }
+
+  _finishRun(payload) {
+    this._clearRunTimers();
+    clearTimeout(this.failResetTimer);
+    this.failResetTimer = null;
+    try {
+      this._saveResult(payload);
+      if (payload && payload.searchOnly) {
+        this._applySearchOnly(payload);
+        return;
+      }
+      this._applyPayload(payload);
+    } catch (err) {
+      this.log('error', `结果处理失败：${err.message}`);
+      this._failRun(err.message);
+    }
+  }
+
+  _saveResult(payload) {
+    if (!this.currentOutDir) return;
+    const file = path.join(this.currentOutDir, 'result.json');
+    fs.writeFileSync(file, JSON.stringify({ savedAt: new Date().toISOString(), payload }, null, 2), 'utf8');
+    this.log('info', `结果已保存：${file}`);
+  }
+
+  _applyPayload(payload) {
+    const search = payload.search || {};
+    const asr = payload.asr || { segments: [] };
+    const plainText = search.plainText || '';
+    const std = aligner.splitStandardLines(plainText);
+
+    this.log('info', `歌词结果：verified=${search.verified} source=${search.source || 'none'} similarity=${search.similarity}`);
+    this.log('info', `前奏/尾声过滤：${(search.removedLines || []).length} 行 ${JSON.stringify(search.removedLines || [])}`);
+    this.log('info', `句数统计：ASR=${asr.segments.length}，标准文本=${std.lines.length}（过滤前奏尾声后）`);
+
+    const aligned = aligner.align(std.lines, asr.segments, { audioDurationMs: payload.durationMs || 0 });
+    this.log(
+      'info',
+      `对齐统计：字匹配 ${aligned.stats.matchedChars}/${aligned.stats.stdChars}，匹配率 ${aligned.stats.matchRate}，` +
+        `slide/fill 见下方逐字日志`
+    );
+    for (const item of aligned.log) {
+      this.log('debug', `align i=${item.i} j=${item.j} ch=${item.ch} ${item.action}${item.skipped ? ` skipped=${item.skipped}` : ''} seg=${item.seg}`);
+    }
+
+    this.lastPayload = payload;
+    this.lastAligned = aligned;
+
+    const sentencesSame = aligned.stats.sentencesSame && std.lines.length > 0;
+    if (sentencesSame) {
+      const units = aligned.units;
+      this.log('info', `句数一致，对齐完成：${units.length} 个歌词单元`);
+      this._setState(STATE.DONE, `对齐完成：${units.length} 句`, { stage: 'done', percent: 1 });
+      this._pushLyrics({
+        units,
+        source: search.source,
+        similarity: search.similarity,
+        stats: aligned.stats,
+        removedLines: search.removedLines || [],
+        mode: 'auto',
+      });
+      return;
+    }
+
+    const reason = std.lines.length === 0 ? '未取得可信纯文本歌词' : `ASR ${asr.segments.length} 句 ≠ 标准文本 ${std.lines.length} 句`;
+    this.log('warn', `句数校验未通过（${reason}），弹出手动导入`);
+    this.pendingImport = { payload, aligned, reason };
+    this._setState(STATE.NEED_IMPORT, `句数不一致：${reason}，请手动导入`, { stage: '', percent: 0 });
+    this.deps.openPrompt('import', {
+      title: this.currentTrack ? this.currentTrack.title : '',
+      artist: this.currentTrack ? this.currentTrack.artist : '',
+      reason,
+      asrText: (asr.segments || []).map((s, i) => `${i + 1}. [${s.start.toFixed(2)}-${s.end.toFixed(2)}] ${s.text}`).join('\n'),
+      asrSentenceCount: (asr.segments || []).length,
+      stdSentenceCount: std.lines.length,
+      searchInfo: {
+        source: search.source || '',
+        songTitle: search.songTitle || '',
+        songArtist: search.songArtist || '',
+        similarity: search.similarity || 0,
+        attempts: search.attempts || [],
+      },
+    });
+
+    if (process.env.PIPELINE_AUTO_IMPORT) {
+      const importPath = process.env.PIPELINE_AUTO_IMPORT;
+      setTimeout(() => {
+        try {
+          const text = fs.readFileSync(importPath, 'utf8');
+          this.log('info', `PIPELINE_AUTO_IMPORT 自动提交导入：${importPath}`);
+          const result = this.submitImport(text);
+          if (!result.ok) this.log('error', `自动导入失败：${result.message}`);
+        } catch (err) {
+          this.log('error', `自动导入失败：${err.message}`);
+        }
+      }, 15000);
+    }
+  }
+
+  /**
+   * 「仅获取歌词」：不做对齐，按行生成近似时间轴（每行 +4 秒）
+   */
+  _applySearchOnly(payload) {
+    const search = payload.search || {};
+    const plainText = String(search.plainText || '');
+    const std = aligner.splitStandardLines(plainText);
+    const durationMs = Number(payload.durationMs) || 0;
+
+    if (!std.lines.length) {
+      this.log('error', '仅获取歌词：未搜索到可用歌词正文');
+      this._failRun('未搜索到可用歌词');
+      return;
+    }
+
+    const STEP_MS = 4000;
+    const total = std.lines.length;
+    const units = std.lines.map((line, index) => {
+      const startMs = index * STEP_MS;
+      const endMs = index + 1 < total ? (index + 1) * STEP_MS : durationMs > startMs ? durationMs : startMs + STEP_MS;
+      const chars = aligner.toComparableChars(line.text);
+      return { index, text: line.text, startMs, endMs, charCount: chars.length, matchedChars: 0 };
+    });
+
+    this.log(
+      'info',
+      `仅获取歌词完成：${units.length} 句，来源=${search.source || 'none'}，前奏/尾声过滤 ${(search.removedLines || []).length} 行`
+    );
+    this._setState(STATE.DONE, `已获取歌词（未对齐）：${units.length} 句`, { stage: 'done', percent: 1 });
+    this._pushLyrics({
+      units,
+      source: search.source || 'none',
+      similarity: typeof search.similarity === 'number' ? search.similarity : null,
+      stats: null,
+      removedLines: search.removedLines || [],
+      mode: 'lyrics-only',
+      approximate: true,
+    });
+  }
+
+  _pushLyrics(lyrics) {
+    this.currentLyrics = lyrics;
+    this.deps.onLyrics(lyrics);
+  }
+
+  getLyrics() {
+    return this.currentLyrics || null;
+  }
+
+  /* ---------------- 手动导入 ---------------- */
+
+  submitImport(text) {
+    if (this.state !== STATE.NEED_IMPORT) return { ok: false, message: '当前不在手动导入状态' };
+    const parsed = importer.parseImportText(text);
+    if (!parsed.ok) {
+      this.log('warn', `导入解析失败：${JSON.stringify(parsed.errors)}`);
+      return { ok: false, message: parsed.errors.map((e) => `第 ${e.line} 行：${e.message}`).join('；'), errors: parsed.errors };
+    }
+
+    const units = importer.groupsToUnits(parsed.groups);
+    const totalSubs = parsed.groups.reduce((acc, g) => acc + g.subs.length, 0);
+    this.log('info', `手动导入成功：${units.length} 组（主音轨 ${units.length}，副音轨 ${totalSubs}）`);
+    this.pendingImport = null;
+    this._setState(STATE.IDLE, '');
+    this._pushLyrics({
+      units,
+      source: 'manual',
+      similarity: null,
+      stats: null,
+      removedLines: [],
+      mode: 'manual',
+      groups: parsed.groups.length,
+    });
+    this.deps.closePrompt();
+    return { ok: true };
+  }
+
+  cancelImport() {
+    if (this.state !== STATE.NEED_IMPORT) return;
+    this.log('info', '手动导入弹窗关闭，本次修改作废');
+    const info = this.pendingImport;
+    this.pendingImport = null;
+    const reason = info ? info.reason : '';
+    this._setState(STATE.IDLE, '');
+    this._pushLyrics({ units: [], source: 'none', similarity: null, stats: null, removedLines: [], mode: 'none' });
+    if (reason) this.log('info', `取消原因：${reason}`);
+  }
+
+  /** 弹窗被系统关闭（点 X）时的统一入口 */
+  handlePromptClosed() {
+    if (this.state === STATE.CONFIRM) {
+      this.log('info', '确认弹窗关闭，视为「否」');
+      this.confirmAnswer(false);
+    } else if (this.state === STATE.NEED_IMPORT) {
+      this.cancelImport();
+    }
+  }
+
+  /* ---------------- 设置 ---------------- */
+
+  setAutoEnabled(enabled) {
+    this.deps.settings.set('autoPipeline', !!enabled);
+    this.log('info', `自动对齐流水线已${enabled ? '开启' : '关闭'}`);
+    this._setState(this.state, this.message);
+  }
+
+  shutdown() {
+    clearTimeout(this.failResetTimer);
+    this.failResetTimer = null;
+    if (this.worker && this.worker.stdin.writable) {
+      try {
+        this.worker.stdin.write(JSON.stringify({ cmd: 'shutdown' }) + '\n');
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    setTimeout(() => this._killWorker(), 500);
+  }
+}
+
+module.exports = { PipelineManager, STATE, STAGE_TEXT };
