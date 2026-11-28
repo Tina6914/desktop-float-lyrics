@@ -167,6 +167,15 @@ class PipelineManager {
     if (track.key && track.key === this.lastHandledKey) return;
 
     this.abortCurrent('切歌');
+
+    // 阶段 3-2：先按「歌名|歌手」精准查本地缓存，命中则跳过搜索/分离/ASR 整条流水线
+    const cached = this._loadLyricsCache(track);
+    if (cached) {
+      this.lastHandledKey = track.key || '';
+      this._applyCachedLyrics(track, cached);
+      return;
+    }
+
     if (!this.deps.settings.get('autoPipeline')) return;
 
     const { best } = this.deps.library.match({ title: track.title, artist: track.artist });
@@ -188,6 +197,49 @@ class PipelineManager {
       matchScore: best.score,
       cacheTrack: { title: track.title, artist: track.artist || '' },
     });
+  }
+
+  /**
+   * 阶段 3-2：读取当前歌曲的缓存
+   * 命中返回结果；未命中 / 文件损坏 / 主键不一致一律返回 null，由调用方回退正常识别
+   */
+  _loadLyricsCache(track) {
+    if (!this.lyricsCache || typeof this.lyricsCache.load !== 'function') return null;
+    let result = null;
+    try {
+      result = this.lyricsCache.load(track);
+    } catch (err) {
+      this.log('warn', `歌词缓存读取异常，按未命中回退正常识别：${err && err.message ? err.message : String(err)}`);
+      return null;
+    }
+    if (result && result.ok) return result;
+
+    const label = `${track.title} - ${track.artist || '未知歌手'}`;
+    const reason = result ? result.reason : 'unknown';
+    const detail = result && result.message ? `：${result.message}` : '';
+    if (reason === 'miss') {
+      this.log('info', `歌词缓存未命中：${label}`);
+    } else if (reason !== 'no-key') {
+      this.log('warn', `歌词缓存不可用（${reason}${detail}），回退正常识别：${label}`);
+    }
+    return null;
+  }
+
+  /** 命中缓存：直接驱动悬浮窗渲染，不启动 worker、不做搜索/分离/ASR */
+  _applyCachedLyrics(track, result) {
+    const lyrics = result.lyrics;
+    this.currentTrack = { title: track.title, artist: track.artist || '', durationMs: track.durationMs || 0 };
+    // 手动识别重跑后仍用播放中的原始歌名/歌手覆盖同一主键
+    this.cacheTrack = { title: track.title, artist: track.artist || '' };
+    this.currentEntry = null;
+    this.currentOutDir = null;
+    this._setState(STATE.DONE, `已加载本地缓存：${lyrics.units.length} 句`, { stage: 'done', percent: 1 });
+    this.log(
+      'info',
+      `歌词缓存命中：${track.title} - ${track.artist || '未知歌手'}，${lyrics.units.length} 句，` +
+        `来源=${lyrics.source || 'cache'}，模式=${lyrics.mode || 'unknown'} -> ${result.filePath}`
+    );
+    this._pushLyrics(lyrics);
   }
 
   /** 手动触发（托盘/悬浮窗按钮），忽略自动开关，同样先弹确认 */
