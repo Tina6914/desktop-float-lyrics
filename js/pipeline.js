@@ -59,6 +59,8 @@ class PipelineManager {
     this.percent = 0;
     this.currentTrack = null;
     this.currentEntry = null;
+    this.cacheTrack = null;
+    this.lyricsCache = deps.lyricsCache || null;
     this.lastHandledKey = '';
     this.confirmAccepted = null;
     this.pendingImport = null;
@@ -133,6 +135,7 @@ class PipelineManager {
     this.currentEntry = null;
     this.currentOutDir = null;
     this.currentTrack = null;
+    this.cacheTrack = null;
     this.currentLyrics = null;
     this.lastPayload = null;
     this.lastAligned = null;
@@ -183,6 +186,7 @@ class PipelineManager {
       durationMs: track.durationMs || 0,
       audioPath: best.filePath,
       matchScore: best.score,
+      cacheTrack: { title: track.title, artist: track.artist || '' },
     });
   }
 
@@ -210,6 +214,7 @@ class PipelineManager {
       durationMs: track.durationMs || 0,
       audioPath: best.filePath,
       matchScore: best.score,
+      cacheTrack: { title: track.title, artist: track.artist || '' },
     });
     return true;
   }
@@ -217,6 +222,10 @@ class PipelineManager {
   requestConfirm(entry) {
     this.currentTrack = { title: entry.title, artist: entry.artist, durationMs: entry.durationMs };
     this.currentEntry = entry;
+    // 缓存主键取播放中的原始歌名与歌手，歌手为空时只保留歌名
+    this.cacheTrack = entry.cacheTrack
+      ? { title: entry.cacheTrack.title, artist: entry.cacheTrack.artist }
+      : { title: entry.title, artist: entry.artist };
 
     if (process.env.PIPELINE_AUTO_CONFIRM === '1') {
       this.log('info', `PIPELINE_AUTO_CONFIRM=1，自动确认：${entry.title}`);
@@ -487,14 +496,16 @@ class PipelineManager {
       const units = aligned.units;
       this.log('info', `句数一致，对齐完成：${units.length} 个歌词单元`);
       this._setState(STATE.DONE, `对齐完成：${units.length} 句`, { stage: 'done', percent: 1 });
-      this._pushLyrics({
+      const lyrics = {
         units,
         source: search.source,
         similarity: search.similarity,
         stats: aligned.stats,
         removedLines: search.removedLines || [],
         mode: 'auto',
-      });
+      };
+      this._saveLyricsCache(lyrics, 'ASR 自动采用');
+      this._pushLyrics(lyrics);
       return;
     }
 
@@ -578,6 +589,28 @@ class PipelineManager {
     this.deps.onLyrics(lyrics);
   }
 
+  /**
+   * 阶段 3-1：把当前采用的歌词写入本地缓存（同一主键覆盖旧数据）
+   * 触发场景：手动导入提交 / ASR 自动采用；本批次不做播放时自动读取
+   */
+  _saveLyricsCache(lyrics, trigger) {
+    if (!this.lyricsCache) return;
+    const track = this.cacheTrack || this.currentTrack;
+    if (!track || !track.title) {
+      this.log('warn', `歌词缓存未写入（${trigger}）：缺少当前曲目信息`);
+      return;
+    }
+    const result = this.lyricsCache.save(track, lyrics);
+    if (result.ok) {
+      this.log(
+        'info',
+        `歌词缓存已写入（${trigger}）：${track.title} - ${track.artist || '未知歌手'}，${result.unitCount} 个单元 -> ${result.filePath}`
+      );
+    } else {
+      this.log('warn', `歌词缓存未写入（${trigger}）：${result.message}`);
+    }
+  }
+
   getLyrics() {
     return this.currentLyrics || null;
   }
@@ -597,7 +630,7 @@ class PipelineManager {
     this.log('info', `手动导入成功：${units.length} 组（主音轨 ${units.length}，副音轨 ${totalSubs}）`);
     this.pendingImport = null;
     this._setState(STATE.IDLE, '');
-    this._pushLyrics({
+    const lyrics = {
       units,
       source: 'manual',
       similarity: null,
@@ -605,7 +638,9 @@ class PipelineManager {
       removedLines: [],
       mode: 'manual',
       groups: parsed.groups.length,
-    });
+    };
+    this._saveLyricsCache(lyrics, '手动导入提交');
+    this._pushLyrics(lyrics);
     this.deps.closePrompt();
     return { ok: true };
   }

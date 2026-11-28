@@ -9,6 +9,7 @@ const readline = require('node:readline');
 const { SettingsStore } = require('./js/settings');
 const { LibraryIndex } = require('./js/library');
 const { PipelineManager } = require('./js/pipeline');
+const { LyricsCache } = require('./js/lyrics-cache');
 
 process.on('uncaughtException', (err) => {
   const text = `[${new Date().toISOString()}] uncaughtException: ${err && err.stack ? err.stack : String(err)}\n`;
@@ -565,6 +566,7 @@ if (!gotLock) {
     const userDataDir = app.getPath('userData');
     settings = new SettingsStore(userDataDir);
     library = new LibraryIndex(settings.get('libraryPath'));
+    const lyricsCache = new LyricsCache(userDataDir);
 
     pipeline = new PipelineManager({
       userDataDir,
@@ -572,6 +574,7 @@ if (!gotLock) {
       appRoot: __dirname,
       settings,
       library,
+      lyricsCache,
       onLyrics: (lyrics) => sendLyrics(lyrics),
       onStatus: (status) => sendPipelineStatus(status),
       openPrompt: (mode, data) => openPrompt(mode, data),
