@@ -9,6 +9,12 @@
  *
  * 阶段 3-1：只写不读（save）
  * 阶段 3-2：新增只读加载（load），切歌时按主键精准命中；损坏/不匹配一律视为未命中
+ * 阶段 3-3：容错加固（不改动正常命中/写入语义）
+ *   - 写入：临时文件 + 回读校验 + 原子 rename；任一步失败保留旧缓存，不写坏文件
+ *   - IO 异常归类（权限不足 / 磁盘空间不足 / 文件被占用 / 一般读写失败）
+ *   - 同一主键同一时间只允许一次写入；相同内容自动去重，避免连续识别反复写盘
+ *   - 写入前校验主键与文件名一致，防止串歌
+ *   - 读取：补充空文件 / 关键字段缺失判定；损坏文件只拒绝加载，绝不自动删除
  */
 
 const fs = require('node:fs');
@@ -65,11 +71,37 @@ function validateUnits(units) {
   return '';
 }
 
+/**
+ * 阶段 3-3：把底层 IO 错误归类，便于界面区分「权限不足 / 磁盘空间不足 / 文件被占用 / 一般读写失败」
+ * @returns {{kind:'permission'|'space'|'busy'|'io', code:string, message:string}}
+ */
+function classifyIoError(err) {
+  const code = err && err.code ? String(err.code) : '';
+  const raw = err && err.message ? err.message : String(err);
+  switch (code) {
+    case 'EACCES':
+    case 'EPERM':
+      return { kind: 'permission', code, message: '权限不足，无法读写缓存文件' };
+    case 'ENOSPC':
+    case 'EDQUOT':
+      return { kind: 'space', code, message: '磁盘空间不足，无法写入缓存' };
+    case 'EBUSY':
+    case 'EAGAIN':
+    case 'EMFILE':
+    case 'ENFILE':
+      return { kind: 'busy', code, message: '缓存文件被占用或资源繁忙，请稍后重试' };
+    default:
+      return { kind: 'io', code, message: raw };
+  }
+}
+
 class LyricsCache {
   constructor(userDataDir) {
     if (!userDataDir) throw new Error('LyricsCache 需要 userData 目录');
     this.dir = path.join(userDataDir, 'lyrics-cache');
     fs.mkdirSync(this.dir, { recursive: true });
+    // 阶段 3-3：进程内写锁，保证同一首歌同一时间只执行一次写缓存
+    this._writingKeys = new Set();
   }
 
   keyOf(title, artist) {
@@ -81,20 +113,33 @@ class LyricsCache {
     return path.join(this.dir, `${name}.json`);
   }
 
+  /** 阶段 3-3：用于「相同内容去重」的签名（忽略 savedAt 等易变字段） */
+  _contentSignature(record) {
+    return JSON.stringify({
+      version: record.version,
+      key: record.key,
+      title: record.title,
+      artist: record.artist,
+      source: record.source,
+      mode: record.mode,
+      units: record.units,
+    });
+  }
+
   /**
    * 保存（或覆盖）一首歌的歌词缓存
    * @param {{title:string, artist?:string}} track 播放中的曲目，作为主键来源
    * @param {{units:Array, source?:string, mode?:string}} lyrics 当前采用的歌词
-   * @returns {{ok:boolean, message?:string, filePath?:string, key?:string, unitCount?:number}}
+   * @returns {{ok:boolean, reason?:string, message?:string, filePath?:string, key?:string, unitCount?:number, code?:string, skipped?:boolean}}
    */
   save(track, lyrics) {
     const title = normalizeText(track && track.title);
     const artist = normalizeText(track && track.artist);
     const key = buildLyricsCacheKey(title, artist);
-    if (!key) return { ok: false, message: '缺少歌名，未写入缓存' };
+    if (!key) return { ok: false, reason: 'no-key', message: '缺少歌名，未写入缓存' };
 
     const units = lyrics && Array.isArray(lyrics.units) ? lyrics.units : [];
-    if (!units.length) return { ok: false, message: '歌词单元为空，未写入缓存' };
+    if (!units.length) return { ok: false, reason: 'empty-lyrics', message: '歌词单元为空，未写入缓存' };
 
     const record = {
       version: CACHE_VERSION,
@@ -108,20 +153,115 @@ class LyricsCache {
       units,
     };
 
+    // 阶段 3-3：主键与文件名必须匹配（文件名由主键哈希派生，防止主键被篡改导致串歌）
     const filePath = this.pathOf(key);
-    try {
-      fs.writeFileSync(filePath, JSON.stringify(record, null, 2), 'utf8');
-    } catch (err) {
-      return { ok: false, message: `写入缓存失败：${err.message}` };
+    if (this.pathOf(record.key) !== filePath || !filePath.endsWith('.json')) {
+      return { ok: false, reason: 'key-mismatch', message: '主键与缓存文件名不匹配，拒绝写入' };
     }
-    return { ok: true, filePath, key, unitCount: units.length };
+
+    // 阶段 3-3：同一首歌同一时间只允许一次写入
+    if (this._writingKeys.has(key)) {
+      return { ok: false, reason: 'busy', message: '该歌曲缓存正在写入，跳过重复写入' };
+    }
+    this._writingKeys.add(key);
+    try {
+      // 相同内容去重：已有合法缓存且内容一致则跳过，避免连续识别时反复写盘
+      const existing = this._readRecordQuiet(filePath);
+      if (
+        existing &&
+        existing.version === CACHE_VERSION &&
+        existing.key === key &&
+        this._contentSignature(existing) === this._contentSignature(record)
+      ) {
+        return { ok: true, skipped: true, filePath, key, unitCount: units.length };
+      }
+
+      // 原子写入：先写临时文件 -> 回读校验 -> 原子 rename 覆盖；任一步失败均保留旧缓存
+      const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now().toString(36)}-${crypto
+        .randomBytes(4)
+        .toString('hex')}`;
+
+      try {
+        fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2), 'utf8');
+      } catch (err) {
+        this._safeUnlink(tmpPath);
+        const io = classifyIoError(err);
+        return { ok: false, reason: io.kind, message: `写入缓存失败：${io.message}`, code: io.code };
+      }
+
+      // 写入后立刻回读校验，确认写入成功
+      const verify = this._verifyFile(tmpPath, key, units.length);
+      if (!verify.ok) {
+        this._safeUnlink(tmpPath);
+        return { ok: false, reason: 'verify-failed', message: `写入校验失败：${verify.message}`, filePath };
+      }
+
+      try {
+        fs.renameSync(tmpPath, filePath);
+      } catch (err) {
+        this._safeUnlink(tmpPath);
+        const io = classifyIoError(err);
+        return { ok: false, reason: io.kind, message: `写入缓存失败：${io.message}`, code: io.code };
+      }
+
+      return { ok: true, filePath, key, unitCount: units.length };
+    } finally {
+      this._writingKeys.delete(key);
+    }
+  }
+
+  /** 读取并解析已有记录，失败一律返回 null（仅用于去重判断，不影响主流程） */
+  _readRecordQuiet(filePath) {
+    try {
+      const text = fs.readFileSync(filePath, 'utf8');
+      if (!text || !text.trim()) return null;
+      const rec = JSON.parse(text);
+      if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return null;
+      return rec;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** 写入后回读校验：能解析、版本/主键/单元数一致且结构合法 */
+  _verifyFile(filePath, key, unitCount) {
+    let text;
+    try {
+      text = fs.readFileSync(filePath, 'utf8');
+    } catch (err) {
+      const io = classifyIoError(err);
+      return { ok: false, message: `回读失败（${io.message}）` };
+    }
+    let rec;
+    try {
+      rec = JSON.parse(text);
+    } catch (_) {
+      return { ok: false, message: '回读内容不是合法 JSON' };
+    }
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return { ok: false, message: '回读结构非法' };
+    if (rec.version !== CACHE_VERSION) return { ok: false, message: '回读版本不一致' };
+    if (rec.key !== key) return { ok: false, message: '回读主键不一致' };
+    if (!Array.isArray(rec.units) || rec.units.length !== unitCount) {
+      return { ok: false, message: '回读歌词单元数不一致' };
+    }
+    const invalid = validateUnits(rec.units);
+    if (invalid) return { ok: false, message: `回读歌词结构非法：${invalid}` };
+    return { ok: true };
+  }
+
+  _safeUnlink(filePath) {
+    try {
+      fs.unlinkSync(filePath);
+    } catch (_) {
+      /* ignore */
+    }
   }
 
   /**
-   * 按播放中的曲目读取歌词缓存（阶段 3-2）
+   * 按播放中的曲目读取歌词缓存（阶段 3-2 / 3-3）
    * - 只认同一主键：record.key 必须与歌名|歌手 完全一致，不做模糊匹配
-   * - 文件不存在 / JSON 解析失败 / 版本不符 / 结构非法 → ok=false，调用方回退正常识别
-   * - 本方法不抛异常，任何异常都转换为 ok=false
+   * - 文件不存在 / 为空 / JSON 解析失败 / 关键字段缺失 / 版本不符 / 结构非法 → ok=false，调用方回退正常识别
+   * - 本方法不抛异常，任何异常都转换为 ok=false；损坏文件只拒绝加载，绝不删除
    * @param {{title:string, artist?:string}} track
    * @returns {{ok:boolean, reason?:string, message?:string, filePath?:string, key?:string, lyrics?:object}}
    */
@@ -137,7 +277,20 @@ class LyricsCache {
       text = fs.readFileSync(filePath, 'utf8');
     } catch (err) {
       if (err && err.code === 'ENOENT') return { ok: false, reason: 'miss', filePath };
-      return { ok: false, reason: 'read-error', message: err && err.message ? err.message : String(err), filePath };
+      const io = classifyIoError(err);
+      return {
+        ok: false,
+        reason: 'read-error',
+        ioKind: io.kind,
+        message: io.message,
+        code: io.code,
+        filePath,
+      };
+    }
+
+    // 阶段 3-3：空文件直接判定无效（保留文件，不删除）
+    if (!text || !text.trim()) {
+      return { ok: false, reason: 'empty-file', message: '缓存文件为空', filePath };
     }
 
     let record;
@@ -149,6 +302,10 @@ class LyricsCache {
 
     if (!record || typeof record !== 'object' || Array.isArray(record)) {
       return { ok: false, reason: 'corrupt', message: '缓存结构非法', filePath };
+    }
+    // 阶段 3-3：关键字段缺失单独判定
+    if (!('version' in record) || !('key' in record) || !('units' in record)) {
+      return { ok: false, reason: 'missing-field', message: '缓存缺少关键字段', filePath };
     }
     if (record.version !== CACHE_VERSION) {
       return { ok: false, reason: 'version', message: `缓存版本不匹配（${record.version}）`, filePath };
@@ -184,4 +341,4 @@ class LyricsCache {
   }
 }
 
-module.exports = { LyricsCache, buildLyricsCacheKey, CACHE_VERSION };
+module.exports = { LyricsCache, buildLyricsCacheKey, CACHE_VERSION, classifyIoError };

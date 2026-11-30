@@ -70,6 +70,8 @@ class PipelineManager {
     this.requestSeq = 1;
     this.hardTimeout = null;
     this.failResetTimer = null;
+    // 阶段 3-3：提示去重表（同文案在窗口期内不重复弹），避免刷屏
+    this._noticeLog = new Map();
 
     this.cacheDir = path.join(deps.userDataDir, 'cache');
     this.modelDir = path.join(deps.userDataDir, 'models');
@@ -91,6 +93,30 @@ class PipelineManager {
     } catch (_) {
       /* ignore */
     }
+  }
+
+  /**
+   * 阶段 3-3：统一的用户提示出口（缓存异常 / 保存失败 / 权限不足）
+   * - 同一 kind+text 在 dedupeMs 窗口内只提示一次，避免刷屏、重复弹窗
+   * - 通过 deps.onNotice 交给主进程展示（悬浮窗内轻量提示条）
+   */
+  _notice(kind, text, dedupeMs = 10000) {
+    const now = Date.now();
+    const dedupeKey = `${kind}|${text}`;
+    const last = this._noticeLog.get(dedupeKey) || 0;
+    if (now - last < dedupeMs) return false;
+    this._noticeLog.set(dedupeKey, now);
+    if (this._noticeLog.size > 50) {
+      for (const [k, ts] of this._noticeLog) {
+        if (now - ts >= dedupeMs) this._noticeLog.delete(k);
+      }
+    }
+    try {
+      if (typeof this.deps.onNotice === 'function') this.deps.onNotice({ kind, text });
+    } catch (_) {
+      /* ignore */
+    }
+    return true;
   }
 
   /* ---------------- 对外状态 ---------------- */
@@ -210,6 +236,7 @@ class PipelineManager {
       result = this.lyricsCache.load(track);
     } catch (err) {
       this.log('warn', `歌词缓存读取异常，按未命中回退正常识别：${err && err.message ? err.message : String(err)}`);
+      this._notice('cache-error', '本地缓存异常，重新识别');
       return null;
     }
     if (result && result.ok) return result;
@@ -219,8 +246,15 @@ class PipelineManager {
     const detail = result && result.message ? `：${result.message}` : '';
     if (reason === 'miss') {
       this.log('info', `歌词缓存未命中：${label}`);
-    } else if (reason !== 'no-key') {
+    } else if (reason === 'no-key') {
+      // 缺少歌名：静默回退，不打扰用户
+    } else if (reason === 'read-error' && result && result.ioKind === 'permission') {
+      this.log('warn', `歌词缓存读取失败（权限不足${detail}），回退正常识别：${label}`);
+      this._notice('cache-permission', '本地缓存读取权限不足，重新识别');
+    } else {
+      // 阶段 3-3：损坏 / 空文件 / 关键字段缺失 / 版本不符 / 主键不一致等统一友好提示
       this.log('warn', `歌词缓存不可用（${reason}${detail}），回退正常识别：${label}`);
+      this._notice('cache-error', '本地缓存异常，重新识别');
     }
     return null;
   }
@@ -652,14 +686,46 @@ class PipelineManager {
       this.log('warn', `歌词缓存未写入（${trigger}）：缺少当前曲目信息`);
       return;
     }
-    const result = this.lyricsCache.save(track, lyrics);
-    if (result.ok) {
-      this.log(
-        'info',
-        `歌词缓存已写入（${trigger}）：${track.title} - ${track.artist || '未知歌手'}，${result.unitCount} 个单元 -> ${result.filePath}`
-      );
+    let result;
+    try {
+      result = this.lyricsCache.save(track, lyrics);
+    } catch (err) {
+      this.log('warn', `歌词缓存写入异常（${trigger}）：${err && err.message ? err.message : String(err)}`);
+      this._notice('cache-save-fail', '本地缓存保存失败，已保留原缓存');
+      return;
+    }
+    if (result && result.ok) {
+      if (result.skipped) {
+        this.log(
+          'info',
+          `歌词缓存内容未变化，跳过重复写入（${trigger}）：${track.title} - ${track.artist || '未知歌手'}`
+        );
+      } else {
+        this.log(
+          'info',
+          `歌词缓存已写入（${trigger}）：${track.title} - ${track.artist || '未知歌手'}，${result.unitCount} 个单元 -> ${result.filePath}`
+        );
+      }
+      return;
+    }
+
+    // 阶段 3-3：写入失败按类型给出区分提示；原子写保证旧缓存不被破坏
+    const reason = result ? result.reason : 'unknown';
+    const detail = result && result.message ? result.message : '';
+    if (reason === 'permission') {
+      this.log('warn', `歌词缓存未写入（${trigger}）：权限不足 ${detail}`);
+      this._notice('cache-permission', '本地缓存保存失败：权限不足');
+    } else if (reason === 'space') {
+      this.log('warn', `歌词缓存未写入（${trigger}）：磁盘空间不足 ${detail}`);
+      this._notice('cache-save-fail', '本地缓存保存失败：磁盘空间不足');
+    } else if (reason === 'busy') {
+      this.log('warn', `歌词缓存未写入（${trigger}）：文件被占用 ${detail}`);
+      this._notice('cache-save-fail', '本地缓存保存失败：文件被占用');
+    } else if (reason === 'no-key' || reason === 'empty-lyrics') {
+      this.log('warn', `歌词缓存未写入（${trigger}）：${detail}`);
     } else {
-      this.log('warn', `歌词缓存未写入（${trigger}）：${result.message}`);
+      this.log('warn', `歌词缓存未写入（${trigger}）：${detail}`);
+      this._notice('cache-save-fail', '本地缓存保存失败，已保留原缓存');
     }
   }
 

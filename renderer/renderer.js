@@ -10,12 +10,14 @@ const els = {
   fill: document.getElementById('progressFill'),
   hideBtn: document.getElementById('hideBtn'),
   identifyBtn: document.getElementById('identifyBtn'),
+  notice: document.getElementById('noticeBar'),
 };
 
 let playerState = null;
 let lyricsData = null;
 let pipelineStatus = null;
 let lastSignature = '';
+let noticeTimer = null;
 
 const STATUS_TEXT = {
   none: '未播放',
@@ -51,6 +53,30 @@ function computePosition() {
 function setBadge(kind, text) {
   els.badge.className = `badge ${kind}`;
   els.badge.textContent = text;
+}
+
+/**
+ * 阶段 3-3：缓存相关轻量提示（缓存异常 / 保存失败 / 权限不足），数秒后淡出
+ * 去重由主进程 pipeline 层负责，这里只负责单条展示
+ */
+function showNotice(data) {
+  if (!els.notice || !data || !data.text) return;
+  const kind = data.kind || '';
+  let cls = '';
+  if (kind === 'cache-permission') cls = ' error';
+  else if (kind === 'cache-error' || kind === 'cache-save-fail') cls = ' warn';
+  els.notice.className = `notice-bar${cls}`;
+  els.notice.textContent = data.text;
+  els.notice.hidden = false;
+  void els.notice.offsetWidth;
+  els.notice.classList.add('show');
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => {
+    els.notice.classList.remove('show');
+    noticeTimer = setTimeout(() => {
+      els.notice.hidden = true;
+    }, 240);
+  }, 3200);
 }
 
 function isBusyStatus(status) {
@@ -274,6 +300,10 @@ if (window.lyricsAPI) {
       lastSignature = '';
       renderLyrics();
     });
+  }
+
+  if (typeof window.lyricsAPI.onNotice === 'function') {
+    window.lyricsAPI.onNotice((data) => showNotice(data));
   }
 
   if (typeof window.lyricsAPI.hideWindow === 'function') {

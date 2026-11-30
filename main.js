@@ -96,6 +96,13 @@ function sendPipelineStatus(status) {
   }
 }
 
+// 阶段 3-3：缓存异常 / 保存失败 / 权限不足的轻量提示，转发到悬浮窗提示条
+function sendNotice(notice) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('notice:show', notice);
+  }
+}
+
 /* ---------------- SMTC 桥接子进程 ---------------- */
 
 function resolveBridgeScript() {
@@ -577,6 +584,7 @@ if (!gotLock) {
       lyricsCache,
       onLyrics: (lyrics) => sendLyrics(lyrics),
       onStatus: (status) => sendPipelineStatus(status),
+      onNotice: (notice) => sendNotice(notice),
       openPrompt: (mode, data) => openPrompt(mode, data),
       closePrompt: () => closePrompt(),
     });

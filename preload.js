@@ -31,6 +31,13 @@ contextBridge.exposeInMainWorld('lyricsAPI', {
   },
 
   /**
+   * 阶段 3-3：缓存相关轻量提示（缓存异常 / 保存失败 / 权限不足）
+   */
+  onNotice(callback) {
+    return subscribe('notice:show', callback);
+  },
+
+  /**
    * 隐藏悬浮窗（回到托盘）
    */
   hideWindow() {
