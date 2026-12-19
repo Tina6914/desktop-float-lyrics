@@ -1,3 +1,5 @@
+!\[悬浮歌词效果](./assets/preview.png)
+
 \# desktop-float-lyrics
 
 Windows 本地悬浮歌词工具
@@ -61,6 +63,4 @@ Windows 本地悬浮歌词工具
 \- 切换媒体源后歌词不自动恢复
 
 \- 歌词编辑粘贴逻辑优化
-
-
 
