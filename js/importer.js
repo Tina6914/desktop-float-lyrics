@@ -13,7 +13,8 @@
  * - 组内出现主音轨后，本组后续副音轨全部归属该主音轨；
  * - 组内已有主音轨后又出现主音轨，视为开启新组（保证一组只有一个主唱）；
  * - 只有副音轨的组为纯副音轨组；
- * - 主音轨只能有起始时间；副音轨必须同时提供起止时间且结束大于开始；
+ * - 主音轨必须有起始时间，结束时间可选（格式与副音轨一致：末尾追加 [结束时间]）；
+ * - 副音轨必须同时提供起止时间且结束大于开始；
  * - 存在任何解析错误时整体不保存（errors 非空）。
  */
 
@@ -27,7 +28,7 @@ const LINE_RE = new RegExp(
     '\\s*\\])?\\s*$'
 );
 
-const FORMAT_HINT = '需形如：主音轨 [00:00:00.00] 文本 / 副音轨 [00:00:01.00] 文本 [00:00:04.00]';
+const FORMAT_HINT = '需形如：主音轨 [00:00:00.00] 文本 [00:00:03.00]（结束时间可选） / 副音轨 [00:00:01.00] 文本 [00:00:04.00]';
 
 function parseTimeMs(h, m, s, frac) {
   const hh = Number(h);
@@ -81,19 +82,25 @@ function parseImportText(text) {
       errors.push({ line: lineNo, message: '起始时间格式非法' });
       return;
     }
+    // 写了结束时间但格式非法：明确报错，避免被当成「无结束时间」静默忽略
+    if (match[7] !== undefined && endMs === null) {
+      errors.push({ line: lineNo, message: '结束时间格式非法' });
+      return;
+    }
     if (!content) {
       errors.push({ line: lineNo, message: '缺少歌词文本' });
       return;
     }
 
     if (role === '主音轨') {
-      if (endMs !== null) {
-        errors.push({ line: lineNo, message: '主音轨只能有起始时间，不能带结束时间' });
+      // 主音轨结束时间可选：有则必须大于起始时间
+      if (endMs !== null && endMs <= startMs) {
+        errors.push({ line: lineNo, message: '主音轨结束时间必须大于起始时间' });
         return;
       }
       // 空行后开新组；组内已有主音轨时也开启新组
       if (!current || current.main) openGroup();
-      current.main = { text: content, startMs };
+      current.main = { text: content, startMs, endMs };
       return;
     }
 
@@ -120,7 +127,8 @@ function parseImportText(text) {
 /**
  * 将解析结果转为渲染用的句组单元：
  * - 每个 unit 代表一个「组」，包含可选主音轨与若干副音轨；
- * - 主音轨结束时间取下一组主音轨开始时间，否则取本组最晚副音轨结束，否则 +4s；
+ * - 主音轨若带显式结束时间，则以该时间作为结束（endExplicit=true，用于到点淡出）；
+ * - 主音轨无结束时间时沿用旧逻辑：下一组主音轨开始时间 > 本组最晚副音轨结束 > 起始时间 +4s；
  * - 纯副音轨组 mainTrack 为 null。
  */
 function groupsToUnits(groups) {
@@ -131,14 +139,22 @@ function groupsToUnits(groups) {
     const nextMainStart = next && next.main ? next.main.startMs : null;
 
     let mainEndMs = null;
+    let endExplicit = false;
     if (main) {
-      const subMaxEnd = subs.reduce((acc, s) => Math.max(acc, s.endMs), 0);
-      if (nextMainStart !== null && nextMainStart > main.startMs) {
-        mainEndMs = nextMainStart;
-      } else if (subMaxEnd > main.startMs) {
-        mainEndMs = subMaxEnd;
+      if (main.endMs !== null && main.endMs !== undefined) {
+        // 任务2：主音轨显式结束时间优先，且标记为显式（渲染端到点淡出而非立即消失）
+        mainEndMs = main.endMs;
+        endExplicit = true;
       } else {
-        mainEndMs = main.startMs + 4000;
+        // 旧逻辑：仅起始时间的主音轨，等下一条主音轨出现才切换消失
+        const subMaxEnd = subs.reduce((acc, s) => Math.max(acc, s.endMs), 0);
+        if (nextMainStart !== null && nextMainStart > main.startMs) {
+          mainEndMs = nextMainStart;
+        } else if (subMaxEnd > main.startMs) {
+          mainEndMs = subMaxEnd;
+        } else {
+          mainEndMs = main.startMs + 4000;
+        }
       }
     }
 
@@ -157,7 +173,7 @@ function groupsToUnits(groups) {
       text: main ? main.text : subs.length ? subs[0].text : '',
       startMs: groupStartMs,
       endMs: groupEndMs,
-      mainTrack: main ? { text: main.text, startMs: main.startMs, endMs: mainEndMs } : null,
+      mainTrack: main ? { text: main.text, startMs: main.startMs, endMs: mainEndMs, endExplicit } : null,
       subTracks: subs.map((s) => ({ text: s.text, startMs: s.startMs, endMs: s.endMs })),
       groupKind: main ? 'main' : 'subs',
     };

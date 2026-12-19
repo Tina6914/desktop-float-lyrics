@@ -84,6 +84,9 @@ if ($null -eq $manager) {
 $lastSignature = ''
 $lastTickAt = 0
 $consecutiveErrors = 0
+# v1.1.3（r9）：记录最近一次上报的播放位置，用于检测拖动进度条造成的位置跳变（拖动不改变会话签名）
+$lastReportedPos = -1
+$jumpThresholdMs = 1000
 
 while ($true) {
     $session = $null
@@ -178,6 +181,7 @@ while ($true) {
             }
             $lastSignature = $signature
             $lastTickAt = $nowMs
+            $lastReportedPos = $positionMs
             $consecutiveErrors = 0
         } elseif ($status -eq 'playing' -and ($nowMs - $lastTickAt) -ge 1000) {
             Write-JsonLine @{
@@ -186,6 +190,16 @@ while ($true) {
                 sampleTime = $nowMs
             }
             $lastTickAt = $nowMs
+            $lastReportedPos = $positionMs
+        } elseif ($lastReportedPos -ge 0 -and [Math]::Abs($positionMs - $lastReportedPos) -ge $jumpThresholdMs) {
+            # v1.1.3（r9）：拖动进度条时签名不变，playing / paused 状态下都需把新位置立即上报，否则歌词停留在旧句子
+            Write-JsonLine @{
+                event      = 'tick'
+                positionMs = [int][Math]::Round($positionMs)
+                sampleTime = $nowMs
+            }
+            $lastTickAt = $nowMs
+            $lastReportedPos = $positionMs
         }
     } catch {
         $consecutiveErrors++

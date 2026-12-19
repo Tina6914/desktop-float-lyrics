@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <title>本地歌词缓存</title>
+  <link rel="stylesheet" href="cache.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="titlebar">
+      <div class="title">本地歌词缓存列表</div>
+      <div class="titlebar-actions">
+        <button class="mini-btn" id="refreshBtn" title="重新加载">刷新</button>
+        <button class="close-btn" id="closeBtn" title="关闭">✕</button>
+      </div>
+    </header>
+
+    <div class="toolbar">
+      <span class="count" id="cacheCount">加载中…</span>
+      <span class="hint">缓存目录：userData/lyrics-cache</span>
+    </div>
+
+    <div class="table-wrap">
+      <table class="cache-table">
+        <thead>
+          <tr>
+            <th class="col-title">歌曲</th>
+            <th class="col-artist">歌手</th>
+            <th class="col-num">单元数</th>
+            <th class="col-source">来源</th>
+            <th class="col-time">保存时间</th>
+          </tr>
+        </thead>
+        <tbody id="cacheBody"></tbody>
+      </table>
+      <div class="empty" id="emptyState" hidden>暂无本地歌词缓存</div>
+    </div>
+  </div>
+
+  <script src="cache.js"></script>
+</body>
+</html>

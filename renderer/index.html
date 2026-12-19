@@ -8,7 +8,10 @@
 </head>
 <body>
   <div class="card" id="card">
-    <div class="notice-bar" id="noticeBar" hidden></div>
+    <div class="notice-bar" id="noticeBar" hidden>
+      <span class="notice-text" id="noticeText"></span>
+      <button class="notice-action" id="noticeActionBtn" type="button" hidden>选择文件夹</button>
+    </div>
     <div class="head">
       <div class="lyric-block">
         <div class="track-title" id="trackTitle">等待播放</div>
@@ -24,6 +27,7 @@
     <div class="foot">
       <span class="time" id="timeText">00:00 / 00:00</span>
       <div class="foot-right">
+        <button class="identify-btn" id="editBtn" title="编辑本地缓存歌词" hidden>修改</button>
         <button class="identify-btn" id="identifyBtn" title="为当前歌曲生成歌词">识别</button>
         <span class="badge" id="statusBadge">未播放</span>
       </div>

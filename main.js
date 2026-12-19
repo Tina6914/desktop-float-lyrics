@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, Tray, Menu, nativeImage, screen, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, screen, ipcMain, shell, dialog } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
@@ -10,6 +10,7 @@ const { SettingsStore } = require('./js/settings');
 const { LibraryIndex } = require('./js/library');
 const { PipelineManager } = require('./js/pipeline');
 const { LyricsCache } = require('./js/lyrics-cache');
+const { Updater } = require('./js/updater');
 
 process.on('uncaughtException', (err) => {
   const text = `[${new Date().toISOString()}] uncaughtException: ${err && err.stack ? err.stack : String(err)}\n`;
@@ -23,17 +24,25 @@ process.on('uncaughtException', (err) => {
   console.error(text);
 });
 
-const WINDOW_WIDTH = 470;
-const WINDOW_HEIGHT = 208;
+const WINDOW_WIDTH = 430;
+const WINDOW_HEIGHT = 190;
+
+// v1.1.2：调试预览入口仅在开发构建（未打包）生效，正式包内忽略 PREVIEW_* 环境变量
+const DEV_PREVIEW_PROMPT = !app.isPackaged && !!process.env.PREVIEW_PROMPT;
+const DEV_PREVIEW_LYRICS = !app.isPackaged && !!process.env.PREVIEW_LYRICS_FILE;
 
 const PROMPT_SIZE = {
   confirm: { width: 540, height: 250 },
-  import: { width: 720, height: 620 },
+  // 阶段 4-1：双栏编辑器需要更宽的窗口（左预览 + 右导入 + 行编辑 + 5 个操作按钮）
+  import: { width: 1080, height: 700 },
 };
 
 let mainWindow = null;
 let promptWindow = null;
+let cacheWindow = null;
+let cacheEditWindow = null;
 let pendingPrompt = null;
+let pendingCacheEdit = null;
 let tray = null;
 let bridge = null;
 let bridgeReader = null;
@@ -45,6 +54,11 @@ let settings = null;
 let library = null;
 let pipeline = null;
 let currentLyrics = null;
+// 阶段 4-1：缓存实例提升为模块级，供缓存列表 IPC 复用（原先为 whenReady 内局部变量）
+let lyricsCache = null;
+// v1.2：本地简易更新
+let updater = null;
+let updateWindow = null;
 
 let currentTrackKey = '';
 let state = emptyState('none');
@@ -147,7 +161,7 @@ function handleBridgeMessage(msg) {
       currentLyrics = null;
       sendLyrics(null);
       broadcast();
-      if (pipeline && !process.env.PREVIEW_PROMPT) {
+      if (pipeline && !DEV_PREVIEW_PROMPT) {
         pipeline.handleTrack({
           title: msg.title || '',
           artist: msg.artist || '',
@@ -300,9 +314,6 @@ function createWindow() {
     if (currentLyrics) sendLyrics(currentLyrics);
     if (pipeline) sendPipelineStatus(pipeline.snapshot());
 
-    if (process.env.DEBUG_WINDOW === '1') {
-      console.log('[debug] bounds =', JSON.stringify(mainWindow.getBounds()), 'visible =', mainWindow.isVisible());
-    }
   });
 
   mainWindow.webContents.on('did-fail-load', (_event, code, description) => {
@@ -313,9 +324,6 @@ function createWindow() {
     console.error('[renderer] 渲染进程退出', JSON.stringify(details));
   });
 
-  mainWindow.webContents.on('console-message', (_event, _level, message) => {
-    console.log('[renderer]', message);
-  });
 
   mainWindow.on('close', (event) => {
     if (!isQuitting) {
@@ -421,6 +429,234 @@ function closePrompt() {
   }
 }
 
+/* ---------------- 缓存列表窗口（阶段 4-1） ---------------- */
+
+function openCacheWindow() {
+  if (cacheWindow && !cacheWindow.isDestroyed()) {
+    cacheWindow.show();
+    cacheWindow.focus();
+    return;
+  }
+
+  cacheWindow = new BrowserWindow({
+    width: 840,
+    height: 580,
+    show: false,
+    frame: false,
+    transparent: false,
+    resizable: true,
+    maximizable: false,
+    minimizable: true,
+    fullscreenable: false,
+    alwaysOnTop: false,
+    skipTaskbar: false,
+    backgroundColor: '#151a23',
+    title: '歌词缓存列表',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  cacheWindow.loadFile(path.join(__dirname, 'renderer', 'cache.html'));
+  cacheWindow.once('ready-to-show', () => {
+    cacheWindow.show();
+    cacheWindow.focus();
+  });
+  cacheWindow.on('closed', () => {
+    cacheWindow = null;
+  });
+}
+
+function closeCacheWindow() {
+  if (cacheWindow && !cacheWindow.isDestroyed()) {
+    const win = cacheWindow;
+    cacheWindow = null;
+    win.destroy();
+  }
+}
+
+/* ---------------- 缓存歌词编辑窗口（独立单栏） ---------------- */
+
+function openCacheEditWindow(data) {
+  pendingCacheEdit = data;
+  if (cacheEditWindow && !cacheEditWindow.isDestroyed()) {
+    cacheEditWindow.webContents.send('cache-edit:data', data);
+    cacheEditWindow.show();
+    cacheEditWindow.focus();
+    return;
+  }
+
+  cacheEditWindow = new BrowserWindow({
+    width: 560,
+    height: 640,
+    show: false,
+    frame: false,
+    transparent: false,
+    resizable: true,
+    maximizable: false,
+    minimizable: true,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: false,
+    backgroundColor: '#151a23',
+    title: '缓存歌词编辑',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  cacheEditWindow.loadFile(path.join(__dirname, 'renderer', 'cache-edit.html'));
+  cacheEditWindow.once('ready-to-show', () => {
+    cacheEditWindow.show();
+    cacheEditWindow.focus();
+  });
+  cacheEditWindow.on('closed', () => {
+    cacheEditWindow = null;
+    pendingCacheEdit = null;
+  });
+}
+
+function closeCacheEditWindow() {
+  if (cacheEditWindow && !cacheEditWindow.isDestroyed()) {
+    const win = cacheEditWindow;
+    cacheEditWindow = null;
+    pendingCacheEdit = null;
+    win.destroy();
+  }
+}
+
+/* ---------------- 更新窗口（v1.2 本地简易更新） ---------------- */
+
+function openUpdateWindow() {
+  if (updateWindow && !updateWindow.isDestroyed()) {
+    updateWindow.show();
+    updateWindow.focus();
+    return;
+  }
+
+  updateWindow = new BrowserWindow({
+    width: 580,
+    height: 480,
+    show: false,
+    frame: false,
+    transparent: false,
+    resizable: false,
+    maximizable: false,
+    minimizable: true,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: false,
+    backgroundColor: '#10141c',
+    title: '检查更新',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  updateWindow.loadFile(path.join(__dirname, 'renderer', 'update.html'));
+  updateWindow.once('ready-to-show', () => {
+    if (updateWindow && !updateWindow.isDestroyed()) {
+      updateWindow.show();
+      updateWindow.focus();
+    }
+  });
+  updateWindow.on('closed', () => {
+    updateWindow = null;
+  });
+}
+
+function closeUpdateWindow() {
+  if (updateWindow && !updateWindow.isDestroyed()) {
+    const win = updateWindow;
+    updateWindow = null;
+    win.destroy();
+  }
+}
+
+/** 启动后延迟异步检查：发现新版本才弹窗，不阻塞主界面、不静默下载 */
+function autoCheckForUpdate() {
+  if (!updater) return;
+  let info;
+  try {
+    info = updater.check();
+  } catch (err) {
+    console.error('[update] 自动检查更新失败:', err && err.message);
+    return;
+  }
+  if (info && info.ok && info.hasUpdate) openUpdateWindow();
+}
+
+/**
+ * 安装后启动健康检查：确认曲库路径与歌词缓存是否仍存在 / 可读。
+ * 只做提示，绝不自动删除、清空、迁移或重建用户数据。
+ */
+function postUpdateHealthCheck() {
+  try {
+    const libPath = settings ? settings.get('libraryPath') : '';
+    if (libPath) {
+      let ok = false;
+      try {
+        ok = fs.statSync(libPath).isDirectory();
+      } catch (_) {
+        ok = false;
+      }
+      if (!ok) sendNotice({ kind: 'warn', text: '安装后检测：曲库路径不可用，请重新设置曲库路径' });
+    }
+    if (lyricsCache) {
+      let res = null;
+      try {
+        res = lyricsCache.list();
+      } catch (err) {
+        sendNotice({ kind: 'warn', text: '安装后检测：读取歌词缓存失败，请检查缓存目录权限' });
+        return;
+      }
+      if (res && res.ok === false) {
+        sendNotice({ kind: 'warn', text: '安装后检测：歌词缓存读取异常，请检查缓存目录' });
+      }
+    }
+  } catch (err) {
+    console.error('[update] 安装后健康检查异常:', err && err.message);
+  }
+}
+
+/** 选择本地 / 局域网更新源目录（含 version.json）并持久化 */
+async function chooseUpdateSource() {
+  const parent = updateWindow && !updateWindow.isDestroyed() ? updateWindow : mainWindow;
+  let result;
+  try {
+    result = await dialog.showOpenDialog(parent, {
+      title: '选择更新源目录（包含 version.json）',
+      properties: ['openDirectory'],
+    });
+  } catch (err) {
+    return { ok: false, reason: 'dialog-failed', message: err && err.message ? err.message : String(err) };
+  }
+
+  if (!result || result.canceled || !Array.isArray(result.filePaths) || result.filePaths.length === 0) {
+    return { ok: false, canceled: true };
+  }
+
+  const selected = result.filePaths[0];
+  try {
+    const st = fs.statSync(selected);
+    if (!st.isDirectory()) return { ok: false, reason: 'not-directory', message: '所选路径不是目录' };
+  } catch (err) {
+    return { ok: false, reason: 'missing', message: '所选目录不存在或无法访问' };
+  }
+
+  if (settings) settings.set('updateSourceDir', selected);
+  return { ok: true, sourceDir: selected };
+}
+
 /* ---------------- 托盘 ---------------- */
 
 function currentTrackForPipeline() {
@@ -456,8 +692,7 @@ function buildTrayMenu() {
       enabled: !(pipeline && pipeline.isBusy()),
       click: () => {
         if (!pipeline) return;
-        const ok = pipeline.triggerManual(currentTrackForPipeline());
-        if (!ok) console.log('[pipeline] 手动触发未命中曲库');
+        pipeline.triggerManual(currentTrackForPipeline());
       },
     },
     { type: 'separator' },
@@ -498,6 +733,21 @@ function buildTrayMenu() {
       click: () => {
         if (!pipeline) return;
         shell.openPath(pipeline.logPath);
+      },
+    },
+    {
+      label: '歌词缓存列表',
+      click: () => openCacheWindow(),
+    },
+    { type: 'separator' },
+    {
+      label: '检查更新',
+      click: () => openUpdateWindow(),
+    },
+    {
+      label: '选择更新源目录',
+      click: () => {
+        chooseUpdateSource();
       },
     },
     { type: 'separator' },
@@ -543,10 +793,57 @@ if (!gotLock) {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
   });
 
-  ipcMain.on('pipeline:trigger', () => {
-    if (!pipeline) return;
-    const ok = pipeline.triggerManual(currentTrackForPipeline());
-    if (!ok) console.log('[pipeline] 悬浮窗识别按钮触发未执行');
+  // 悬浮窗「识别」按钮触发入口：改为 handle 返回结构化结果，供渲染层区分失败原因并提示（业务逻辑不变）
+  ipcMain.handle('pipeline:trigger', () => {
+    if (!pipeline) return { ok: false, reason: 'not-ready' };
+    const track = currentTrackForPipeline();
+    if (!track) return { ok: false, reason: 'no-track' };
+    if (!settings || !settings.get('libraryPath')) return { ok: false, reason: 'no-library' };
+    if (pipeline.isBusy()) return { ok: false, reason: 'busy' };
+    const ok = pipeline.triggerManual(track);
+    return { ok: !!ok, reason: ok ? '' : 'no-match' };
+  });
+
+  // 曲库路径可视化选择：原生文件夹选择器 → 校验目录 → 持久化 → 实时生效（仅改 libraryPath 单字段）
+  ipcMain.handle('settings:select-library', async (event) => {
+    const parent = BrowserWindow.fromWebContents(event.sender) || mainWindow;
+    let result;
+    try {
+      result = await dialog.showOpenDialog(parent, {
+        title: '选择曲库文件夹',
+        properties: ['openDirectory'],
+      });
+    } catch (err) {
+      return { ok: false, reason: 'dialog-failed', message: err && err.message ? err.message : String(err) };
+    }
+
+    // 用户取消：不修改任何配置
+    if (!result || result.canceled || !Array.isArray(result.filePaths) || result.filePaths.length === 0) {
+      return { ok: false, canceled: true };
+    }
+
+    const selected = result.filePaths[0];
+    // 校验路径存在且为有效目录（无效则不写入配置）
+    try {
+      const stat = fs.statSync(selected);
+      if (!stat.isDirectory()) {
+        return { ok: false, reason: 'not-directory', message: '所选路径不是有效目录' };
+      }
+    } catch (err) {
+      return { ok: false, reason: 'missing', message: '所选目录不存在或无法访问' };
+    }
+
+    // 仅更新 libraryPath 单字段并同步写入 userData/settings.json
+    settings.set('libraryPath', selected);
+
+    // 实时生效：更新曲库索引根路径并失效扫描缓存，下次识别直接使用新路径
+    if (library) {
+      library.rootPath = selected;
+      library.files = [];
+      library.scannedAt = 0;
+    }
+
+    return { ok: true, path: selected };
   });
 
   ipcMain.on('prompt:ready', () => {
@@ -569,11 +866,177 @@ if (!gotLock) {
     closePrompt();
   });
 
+  // 阶段 4-1：缓存列表查询（渲染进程通过 invoke 拿取）
+  ipcMain.handle('cache:list', () => {
+    if (!lyricsCache) return { ok: false, reason: 'not-ready', message: '缓存尚未初始化', entries: [] };
+    try {
+      return lyricsCache.list();
+    } catch (err) {
+      return { ok: false, reason: 'io', message: err && err.message ? err.message : String(err), entries: [] };
+    }
+  });
+
+  ipcMain.on('cache:close', () => {
+    closeCacheWindow();
+  });
+
+  // 阶段 4：查询当前歌曲是否存在有效本地缓存（控制悬浮窗【修改】按钮显隐）
+  ipcMain.handle('cache:has', (_event, track) => {
+    if (!lyricsCache) return { ok: false, has: false };
+    try {
+      const result = lyricsCache.load({ title: track && track.title, artist: track && track.artist });
+      return { ok: true, has: !!(result && result.ok) };
+    } catch (err) {
+      return { ok: false, has: false, message: err && err.message ? err.message : String(err) };
+    }
+  });
+
+  // 阶段 4：打开当前歌曲缓存歌词编辑窗口（独立单栏窗口，载入已缓存歌词）
+  ipcMain.on('cache:open-edit', () => {
+    if (!pipeline) return;
+    const prepared = pipeline.prepareCacheEdit(currentTrackForPipeline());
+    if (!prepared || !prepared.ok) return;
+    openCacheEditWindow({ title: prepared.title, artist: prepared.artist, units: prepared.units });
+  });
+
+  // 阶段 4：缓存编辑窗口就绪，推送其数据
+  ipcMain.on('cache-edit:ready', () => {
+    if (cacheEditWindow && !cacheEditWindow.isDestroyed() && pendingCacheEdit) {
+      cacheEditWindow.webContents.send('cache-edit:data', pendingCacheEdit);
+    }
+  });
+
+  // 阶段 4：缓存编辑窗口提交全部改动（复用 pipeline.saveCacheEdit：importer 解析 + 缓存写入）
+  ipcMain.on('cache-edit:save', (event, text) => {
+    if (!pipeline) {
+      event.reply('cache-edit:save-result', { ok: false, message: '流水线未就绪' });
+      return;
+    }
+    const result = pipeline.saveCacheEdit(String(text || ''));
+    event.reply('cache-edit:save-result', result);
+  });
+
+  // 阶段 4：缓存编辑窗口取消 / 关闭
+  ipcMain.on('cache-edit:close', () => {
+    closeCacheEditWindow();
+  });
+
+  /* ---------------- v1.2 本地简易更新 IPC ---------------- */
+
+  ipcMain.handle('update:source', () => {
+    if (!updater) return { ok: false, reason: 'not-ready', message: '更新服务未就绪' };
+    return {
+      ok: true,
+      currentVersion: updater.getCurrentVersion(),
+      mode: updater.getMode(),
+      sourceDir: updater.resolveSourceDir(),
+    };
+  });
+
+  ipcMain.handle('update:check', () => {
+    if (!updater) return { ok: false, reason: 'not-ready', message: '更新服务未就绪' };
+    try {
+      return updater.check();
+    } catch (err) {
+      return { ok: false, reason: 'error', message: err && err.message ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('update:choose-source', () => chooseUpdateSource());
+
+  ipcMain.handle('update:apply', async () => {
+    if (!updater) return { ok: false, reason: 'not-ready', message: '更新服务未就绪' };
+
+    let info;
+    try {
+      info = updater.check();
+    } catch (err) {
+      return { ok: false, reason: 'error', message: err && err.message ? err.message : String(err) };
+    }
+    if (!info || !info.ok) {
+      return { ok: false, reason: (info && info.reason) || 'error', message: (info && info.message) || '无法检查更新' };
+    }
+    if (!info.hasUpdate) {
+      return { ok: false, reason: 'no-update', message: '当前已是最新版本' };
+    }
+
+    const manifestResult = updater.readManifest(info.sourceDir);
+    if (!manifestResult.ok) {
+      return { ok: false, reason: manifestResult.reason, message: manifestResult.message };
+    }
+
+    const kind = info.mode === 'portable' ? 'portable' : 'installer';
+    const staged = updater.stage(manifestResult.manifest, info.sourceDir, kind);
+    if (!staged.ok) {
+      // 复制 / 校验失败：旧版继续运行，不退出、不替换任何文件
+      return { ok: false, reason: staged.reason, message: staged.message };
+    }
+
+    // 校验通过：先保存当前必要状态（settings 已即时落盘，这里显式再保存一次）
+    try {
+      if (settings) settings.save();
+    } catch (_) {
+      /* ignore */
+    }
+
+    // 稍后提交：先让界面显示“准备安装”，再正常关闭程序并启动安装程序
+    setTimeout(() => {
+      let launchErr = null;
+      try {
+        const pid = process.pid;
+        if (kind === 'portable') {
+          const originalExe = process.env.PORTABLE_EXECUTABLE_FILE || app.getPath('exe');
+          updater.commitPortable({ tempPath: staged.tempPath, originalExe, pid });
+        } else {
+          const installDir = path.dirname(app.getPath('exe'));
+          const exeName = path.basename(app.getPath('exe'));
+          updater.commitInstaller({ tempPath: staged.tempPath, installDir, exeName, pid });
+        }
+      } catch (err) {
+        launchErr = err;
+      }
+
+      if (launchErr) {
+        // 启动安装程序失败：保留旧版继续运行
+        if (updateWindow && !updateWindow.isDestroyed()) {
+          updateWindow.webContents.send('update:status', {
+            stage: 'error',
+            message: '启动安装程序失败：' + (launchErr.message || launchErr),
+          });
+        }
+        return;
+      }
+
+      isQuitting = true;
+      if (pipeline) {
+        try {
+          pipeline.shutdown();
+        } catch (_) {
+          /* ignore */
+        }
+      }
+      teardownBridge();
+      app.quit();
+    }, 900);
+
+    return { ok: true, stage: 'prepared', mode: kind, message: '准备安装…' };
+  });
+
+  ipcMain.on('update:dismiss', () => {
+    closeUpdateWindow();
+  });
+
+  ipcMain.on('update:close', () => {
+    closeUpdateWindow();
+  });
+
   app.whenReady().then(() => {
     const userDataDir = app.getPath('userData');
     settings = new SettingsStore(userDataDir);
     library = new LibraryIndex(settings.get('libraryPath'));
-    const lyricsCache = new LyricsCache(userDataDir);
+    lyricsCache = new LyricsCache(userDataDir);
+    // v1.2：本地简易更新（更新源优先环境变量，其次设置项，最后默认目录）
+    updater = new Updater({ app, settings, logger: console });
 
     pipeline = new PipelineManager({
       userDataDir,
@@ -593,8 +1056,17 @@ if (!gotLock) {
     createTray();
     startBridge();
 
+    // v1.2：启动后延迟、异步检查更新（不阻塞主界面；不静默下载、不静默安装）
+    setTimeout(() => {
+      autoCheckForUpdate();
+    }, 3000);
+    // v1.2：安装后检查曲库路径与歌词缓存是否仍存在 / 可读（只提示，不删除、不重建用户数据）
+    setTimeout(() => {
+      postUpdateHealthCheck();
+    }, 4500);
+
     // 仅调试用：预览弹窗与歌词渲染（默认不生效）
-    if (process.env.PREVIEW_PROMPT) {
+    if (DEV_PREVIEW_PROMPT) {
       setTimeout(() => {
         if (process.env.PREVIEW_PROMPT === 'import') {
           openPrompt('import', {
@@ -624,7 +1096,7 @@ if (!gotLock) {
     }
 
 
-    if (process.env.PREVIEW_LYRICS_FILE) {
+    if (DEV_PREVIEW_LYRICS) {
       setTimeout(() => {
 
         try {

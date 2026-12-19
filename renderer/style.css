@@ -21,7 +21,7 @@ body {
   flex-direction: column;
   width: 100%;
   height: 100%;
-  padding: 12px 16px 10px;
+  padding: 10px 14px 8px;
   border-radius: 18px;
   background: linear-gradient(160deg, rgba(28, 33, 45, 0.86), rgba(12, 15, 22, 0.92));
   border: 1px solid rgba(255, 255, 255, 0.1);
@@ -60,7 +60,7 @@ body {
 }
 
 .track-artist {
-  margin-top: 5px;
+  margin-top: 3px;
   font-size: 13px;
   font-weight: 500;
   color: rgba(255, 255, 255, 0.76);
@@ -98,11 +98,11 @@ body {
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
-  justify-content: flex-start;
-  gap: 2px;
+  justify-content: center; /* v1.1：内容垂直居中，压缩上下无效留白 */
+  gap: 3px;
   min-height: 0;
-  margin-top: 8px;
-  padding: 2px 0 2px 9px;
+  margin-top: 4px;
+  padding: 0 0 0 9px; /* v1.1：去掉上下 padding，左右保留安全边距 */
   border-left: 3px solid rgba(95, 227, 192, 0.35);
   overflow: hidden;
   transition: border-color 0.2s ease;
@@ -113,7 +113,7 @@ body {
 }
 
 .lyric-placeholder {
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 600;
   line-height: 1.4;
   color: rgba(255, 255, 255, 0.55);
@@ -129,20 +129,30 @@ body {
 }
 
 .lyric-row {
+  display: flex;
+  align-items: center;
+  justify-content: center; /* v1.1：短句静止居中 */
+  min-width: 0;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow: hidden; /* v1.1：超长句改单行滚动，不再用省略号截断 */
   transition: color 0.16s ease, opacity 0.16s ease;
 }
 
-/* 主音轨：当前主唱，字号/字重/颜色均在副音轨之上 */
+/* v1.1：行内文本节点，flex 下不参与收缩，保证测量与滚动宽度准确 */
+.lyric-text {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* 主音轨：当前主唱，字号/字重/颜色均在副音轨之上；v1.1.2：24px、靠左对齐 */
 .lyric-row.main {
-  font-size: 16px;
+  font-size: 24px;
   font-weight: 700;
-  line-height: 1.3;
+  line-height: 1.2;
+  justify-content: flex-start;
   color: rgba(255, 255, 255, 0.42);
-  -webkit-text-stroke: 0.8px rgba(0, 0, 0, 0.85);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9), 0 0 7px rgba(0, 0, 0, 0.55);
+  -webkit-text-stroke: 1px rgba(0, 0, 0, 0.85);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95), 0 0 6px rgba(0, 0, 0, 0.6);
 }
 
 .lyric-row.main.active {
@@ -151,7 +161,7 @@ body {
 
 /* 副音轨：和声/垫唱，字号更小、颜色更淡，视觉上为副 */
 .lyric-row.sub {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 400;
   line-height: 1.25;
   color: rgba(255, 255, 255, 0.38);
@@ -161,6 +171,48 @@ body {
 
 .lyric-row.sub.active {
   color: rgba(255, 255, 255, 0.78);
+}
+
+/* 阶段 4-2：同一时间范围只有副音轨（无主音轨）时，该副音轨采用主音轨高亮样式展示 */
+.lyric-row.sub.active.as-main {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.2;
+  justify-content: flex-start;
+  color: #ffffff;
+  -webkit-text-stroke: 1px rgba(0, 0, 0, 0.85);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95), 0 0 6px rgba(0, 0, 0, 0.6);
+}
+
+/* v1.1：超长歌词单行滚动（双份文本 + 间隔，无缝循环；短句不触发） */
+.lyric-row.scroll {
+  justify-content: flex-start;
+}
+
+.lyric-scroll-track {
+  display: inline-flex;
+  flex: 0 0 auto;
+  will-change: transform;
+  animation: lyric-marquee var(--scroll-duration, 10s) linear infinite;
+}
+
+.lyric-scroll-track > .lyric-text {
+  margin-right: 48px; /* 循环间隔，保证 translateX(-50%) 恰好等于一个循环单元 */
+}
+
+@keyframes lyric-marquee {
+  0%,
+  12% {
+    transform: translateX(0); /* 起步短暂停留 */
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+/* v1.2：暂停时冻结超长歌词滚动动画（播放状态驱动，恢复后从冻结处继续） */
+.card.is-paused .lyric-scroll-track {
+  animation-play-state: paused;
 }
 
 .lyric-row.future {
@@ -178,7 +230,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-top: 8px;
+  margin-top: 4px;
 }
 
 .foot-right {
@@ -195,14 +247,14 @@ body {
 }
 
 .identify-btn {
-  height: 22px;
-  padding: 0 9px;
-  border-radius: 8px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 7px;
   border: 1px solid rgba(95, 227, 192, 0.45);
   background: rgba(95, 227, 192, 0.14);
   color: #7ff0d2;
   font-family: inherit;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   line-height: 1;
   cursor: pointer;
@@ -223,7 +275,7 @@ body {
 }
 
 .badge {
-  padding: 2px 8px;
+  padding: 1px 7px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
@@ -254,8 +306,8 @@ body {
 .progress-track {
   position: relative;
   width: 100%;
-  height: 4px;
-  margin-top: 8px;
+  height: 3px;
+  margin-top: 4px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.12);
   overflow: hidden;
@@ -316,4 +368,54 @@ body {
   border-color: rgba(255, 91, 91, 0.6);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 91, 91, 0.3),
     inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+/* ---------------- 曲库路径可视化选择：提示条内联文本 + 操作按钮 ---------------- */
+
+.notice-bar .notice-text {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+/* 带「选择文件夹」按钮的提示条：横向排布、可交互、常驻（hidden 时仍由 [hidden] 规则隐藏） */
+.notice-bar.with-action:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  pointer-events: auto;
+}
+
+.notice-bar.with-action .notice-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.notice-action {
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.notice-action:hover:not(:disabled) {
+  background: rgba(95, 227, 192, 0.28);
+  border-color: rgba(95, 227, 192, 0.6);
+}
+
+.notice-action:disabled {
+  opacity: 0.6;
+  cursor: default;
 }

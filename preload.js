@@ -48,7 +48,21 @@ contextBridge.exposeInMainWorld('lyricsAPI', {
    * 手动为当前歌曲触发识别（对应悬浮窗「识别」按钮）
    */
   triggerRecognize() {
-    ipcRenderer.send('pipeline:trigger');
+    // 改为 invoke 以便拿到触发结果（未播放 / 曲库未配置 / 未命中 / 忙 等），供渲染层做失败兜底
+    return ipcRenderer.invoke('pipeline:trigger');
+  },
+
+  /**
+   * 曲库路径可视化选择：唤起系统原生文件夹选择对话框
+   * @returns {Promise<string|null>} 选定目录路径；用户取消返回 null；校验/保存失败时 reject（附带原因）
+   */
+  selectLibraryPath() {
+    return ipcRenderer.invoke('settings:select-library').then((res) => {
+      if (res && res.ok && res.path) return res.path;
+      if (res && res.canceled) return null;
+      const message = (res && res.message) || '选择曲库目录失败';
+      throw new Error(message);
+    });
   },
 
   /**
@@ -73,6 +87,76 @@ contextBridge.exposeInMainWorld('lyricsAPI', {
     },
     close() {
       ipcRenderer.send('prompt:close');
+    },
+  },
+
+  /**
+   * 阶段 4-1：本地歌词缓存查询（列表页）
+   */
+  cache: {
+    list() {
+      return ipcRenderer.invoke('cache:list');
+    },
+    // 阶段 4：查询当前歌曲是否存在有效本地缓存（控制悬浮窗【修改】按钮显隐）
+    has(track) {
+      return ipcRenderer.invoke('cache:has', track);
+    },
+    // 阶段 4：打开当前歌曲缓存歌词编辑窗口（独立单栏窗口）
+    openEdit() {
+      ipcRenderer.send('cache:open-edit');
+    },
+    close() {
+      ipcRenderer.send('cache:close');
+    },
+  },
+
+  // 阶段 4：缓存歌词编辑窗口（独立单栏）
+  cacheEdit: {
+    onData(callback) {
+      return subscribe('cache-edit:data', callback);
+    },
+    onSaveResult(callback) {
+      return subscribe('cache-edit:save-result', callback);
+    },
+    ready() {
+      ipcRenderer.send('cache-edit:ready');
+    },
+    save(text) {
+      ipcRenderer.send('cache-edit:save', String(text || ''));
+    },
+    close() {
+      ipcRenderer.send('cache-edit:close');
+    },
+  },
+
+  // v1.2：本地简易更新（检查 / 复制校验 / 准备安装 / 选择更新源）
+  update: {
+    // 读取当前版本、运行形态、更新源目录
+    source() {
+      return ipcRenderer.invoke('update:source');
+    },
+    // 检查更新（只读，不下载）
+    check() {
+      return ipcRenderer.invoke('update:check');
+    },
+    // 立即更新：复制安装包到临时目录并校验 SHA-256，成功后准备安装
+    apply() {
+      return ipcRenderer.invoke('update:apply');
+    },
+    // 选择本地 / 局域网更新源目录
+    chooseSource() {
+      return ipcRenderer.invoke('update:choose-source');
+    },
+    // 安装准备阶段的状态（如启动安装程序失败）
+    onStatus(callback) {
+      return subscribe('update:status', callback);
+    },
+    // 以后再说 / 关闭更新窗口
+    dismiss() {
+      ipcRenderer.send('update:dismiss');
+    },
+    close() {
+      ipcRenderer.send('update:close');
     },
   },
 });

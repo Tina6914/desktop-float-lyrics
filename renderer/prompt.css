@@ -105,13 +105,18 @@ body {
 
 .actions {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
   gap: 10px;
-  margin-top: 14px;
+  margin-top: 12px;
+}
+
+.actions-spacer {
+  flex: 1;
 }
 
 .btn {
-  min-width: 88px;
+  min-width: 84px;
   height: 34px;
   padding: 0 16px;
   border-radius: 9px;
@@ -157,15 +162,20 @@ body {
   text-overflow: ellipsis;
 }
 
-.panes {
+/* ---------------- 阶段 4-1：双栏编辑器 ---------------- */
+
+.view-import {
+  padding: 12px 16px 12px;
+}
+
+.editor {
   flex: 1;
   display: flex;
   gap: 12px;
   min-height: 0;
 }
 
-.pane {
-  flex: 1;
+.editor-col {
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -176,33 +186,287 @@ body {
   overflow: hidden;
 }
 
-.pane-title {
+.preview-col {
+  flex: 1.15;
+}
+
+.import-col {
+  flex: 1;
+}
+
+.col-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 8px 10px;
-  font-size: 11px;
-  font-weight: 600;
-  color: rgba(255, 255, 255, 0.6);
   background: rgba(255, 255, 255, 0.03);
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
 }
 
-.pane-sub {
-  margin-left: 6px;
+.col-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.col-sub {
+  font-size: 10.5px;
   font-weight: 400;
   color: rgba(255, 255, 255, 0.32);
 }
 
-.asr-text {
+.col-count {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 600;
+  color: #5fe3c0;
+}
+
+.preview-list {
   flex: 1;
-  margin: 0;
-  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
   overflow: auto;
+  user-select: none;
+}
+
+/* ---------------- 阶段 4-2：新增歌词行表单 ---------------- */
+
+.add-row-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  background: rgba(95, 227, 192, 0.06);
+  border-bottom: 1px solid rgba(95, 227, 192, 0.18);
+}
+
+.add-select,
+.add-time,
+.add-text {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(0, 0, 0, 0.28);
+  color: #eaf4ff;
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.add-select {
+  flex: 0 0 auto;
+  color: #dfe9fb;
+}
+
+.add-select:focus,
+.add-time:focus,
+.add-text:focus {
+  border-color: rgba(95, 227, 192, 0.5);
+  background: rgba(0, 0, 0, 0.38);
+}
+
+.add-time {
+  flex: 0 0 118px;
+  font-family: Consolas, 'Cascadia Mono', monospace;
+}
+
+.add-text {
+  flex: 1 1 120px;
+  min-width: 90px;
+}
+
+.mini-add {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.72);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.mini-add:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.mini-add.ok {
+  border-color: rgba(95, 227, 192, 0.5);
+  background: rgba(95, 227, 192, 0.18);
+  color: #7ff0d2;
+}
+
+.mini-add.ok:hover {
+  background: rgba(95, 227, 192, 0.3);
+  color: #ffffff;
+}
+
+.add-hint {
+  padding: 0 10px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: #ff7a7a;
+}
+
+.add-hint:empty {
+  display: none;
+}
+
+.preview-empty {
+  padding: 22px 8px;
+  font-size: 12px;
+  line-height: 1.7;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.35);
+}
+
+.prow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid transparent;
+}
+
+.prow.sub {
+  background: rgba(255, 255, 255, 0.015);
+}
+
+/* 分组间隔：不同组之间拉开间距，视觉上体现「空行分组」 */
+.prow.group-gap {
+  margin-top: 8px;
+}
+
+.prow-role {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.prow.main .prow-role {
+  background: rgba(95, 227, 192, 0.18);
+  color: #7ff0d2;
+  border: 1px solid rgba(95, 227, 192, 0.4);
+}
+
+.prow.sub .prow-role {
+  background: rgba(255, 180, 84, 0.15);
+  color: #ffce8a;
+  border: 1px solid rgba(255, 180, 84, 0.35);
+}
+
+.prow-time {
+  flex: 0 0 auto;
   font-family: Consolas, 'Cascadia Mono', monospace;
   font-size: 11px;
-  line-height: 1.7;
-  color: rgba(214, 230, 255, 0.8);
-  white-space: pre-wrap;
-  word-break: break-all;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+  color: rgba(150, 200, 255, 0.78);
+}
+
+.prow.sub .prow-time {
+  color: rgba(255, 200, 140, 0.72);
+}
+
+/* 时间轴上可编辑的开始 / 结束时间输入框 */
+.prow-time-input {
+  flex: 0 0 auto;
+  width: 88px;
+  height: 24px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(0, 0, 0, 0.25);
+  color: rgba(150, 200, 255, 0.85);
+  font-family: Consolas, 'Cascadia Mono', monospace;
+  font-size: 10.5px;
+  letter-spacing: 0.2px;
+  text-align: center;
+  outline: none;
   user-select: text;
+  -webkit-user-select: text;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.prow.sub .prow-time-input {
+  color: rgba(255, 200, 140, 0.82);
+}
+
+.prow-time-input:focus {
+  border-color: rgba(95, 227, 192, 0.5);
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.prow-time-input.invalid {
+  border-color: rgba(255, 91, 91, 0.85);
+  background: rgba(255, 91, 91, 0.12);
+  color: #ffb4b4;
+}
+
+.prow-text {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(0, 0, 0, 0.25);
+  color: #eaf4ff;
+  font-family: inherit;
+  font-size: 12.5px;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.prow.main .prow-text {
+  font-weight: 600;
+}
+
+.prow-text:focus {
+  border-color: rgba(95, 227, 192, 0.5);
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.prow-del {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.prow-del:hover {
+  background: rgba(255, 91, 91, 0.85);
+  color: #ffffff;
+  border-color: rgba(255, 91, 91, 0.9);
 }
 
 .import-text {
@@ -218,10 +482,24 @@ body {
   font-size: 12px;
   line-height: 1.8;
   user-select: text;
+  -webkit-user-select: text;
+}
+
+.buffer-hint {
+  min-height: 0;
+  padding: 5px 10px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #7ff0d2;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.buffer-hint:empty {
+  display: none;
 }
 
 .errors {
-  max-height: 64px;
+  max-height: 62px;
   margin-top: 8px;
   overflow: auto;
   font-size: 11px;

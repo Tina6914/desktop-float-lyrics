@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <title>检查更新</title>
+  <link rel="stylesheet" href="update.css" />
+</head>
+<body>
+  <div class="card">
+    <header class="head">
+      <div class="title-wrap">
+        <div class="app-title">桌面悬浮歌词</div>
+        <div class="app-sub">版本检查与更新</div>
+      </div>
+      <button class="icon-btn" id="closeBtn" type="button" title="关闭">✕</button>
+    </header>
+
+    <section class="meta">
+      <div class="meta-row">
+        <span class="label">当前版本</span>
+        <span class="value" id="currentVersion">--</span>
+        <span class="mode-badge" id="modeBadge" hidden></span>
+      </div>
+      <div class="meta-row">
+        <span class="label">更新源</span>
+        <span class="source-path" id="sourcePath" title="">--</span>
+        <button class="link-btn" id="chooseSourceBtn" type="button">更改…</button>
+      </div>
+    </section>
+
+    <main class="body">
+      <div class="status" id="statusText">正在检查更新…</div>
+
+      <div class="update-box" id="updateBox" hidden>
+        <div class="versions">
+          <div class="ver">
+            <span class="ver-label">当前版本</span>
+            <span class="ver-num" id="curVer">--</span>
+          </div>
+          <div class="arrow">→</div>
+          <div class="ver">
+            <span class="ver-label">最新版本</span>
+            <span class="ver-num highlight" id="latestVer">--</span>
+          </div>
+        </div>
+        <div class="changelog-title">更新日志</div>
+        <pre class="changelog" id="changelog"></pre>
+        <div class="pkg-info" id="pkgInfo"></div>
+      </div>
+
+      <div class="error-box" id="errorBox" hidden></div>
+    </main>
+
+    <footer class="foot">
+      <button class="btn ghost" id="recheckBtn" type="button">检查更新</button>
+      <div class="foot-right">
+        <button class="btn ghost" id="laterBtn" type="button" hidden>以后再说</button>
+        <button class="btn primary" id="updateBtn" type="button" hidden>立即更新</button>
+      </div>
+    </footer>
+  </div>
+  <script src="update.js"></script>
+</body>
+</html>

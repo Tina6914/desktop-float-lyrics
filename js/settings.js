@@ -10,7 +10,7 @@ const path = require('node:path');
 const DEFAULTS = {
   autoPipeline: true,
   whisperModel: 'small',
-  libraryPath: 'D:\\虚拟C盘\\曲库',
+  libraryPath: '',
   separateVocals: true,
   lyricsSimilarityThreshold: 0.35,
   announceUnknownLibrary: false,

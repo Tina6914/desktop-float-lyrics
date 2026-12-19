@@ -24,6 +24,8 @@ const STATE = {
   CONFIRM: 'confirm',
   RUNNING: 'running',
   NEED_IMPORT: 'need-import',
+  // v1.1.3（r8）：识别结果已进 draft，等待用户确认是否覆盖已有缓存
+  CONFIRM_SAVE: 'confirm-save',
   DONE: 'done',
   FAILED: 'failed',
 };
@@ -64,6 +66,9 @@ class PipelineManager {
     this.lastHandledKey = '';
     this.confirmAccepted = null;
     this.pendingImport = null;
+    // v1.1.3（r8）：识别结果的内存草稿，仅在用户确认后才写入正式缓存
+    this.pendingDraft = null;
+
     this.worker = null;
     this.workerReader = null;
     this.pendingRequestId = null;
@@ -86,8 +91,9 @@ class PipelineManager {
 
   log(level, message) {
     const line = `[${new Date().toISOString()}] [${level}] ${message}`;
+    // 仅错误 / 告警输出到控制台，info/debug 只写日志文件，避免运行时调试噪声
     if (level === 'error') console.error('[pipeline]', message);
-    else console.log('[pipeline]', message);
+    else if (level === 'warn') console.warn('[pipeline]', message);
     try {
       fs.appendFileSync(this.logPath, line + '\n', 'utf8');
     } catch (_) {
@@ -134,9 +140,14 @@ class PipelineManager {
     };
   }
 
-  /** 任务是否占用中（运行 / 等待确认 / 等待手动导入） */
+  /** 任务是否占用中（运行 / 等待确认 / 等待手动导入 / 等待覆盖确认） */
   isBusy() {
-    return this.state === STATE.RUNNING || this.state === STATE.CONFIRM || this.state === STATE.NEED_IMPORT;
+    return (
+      this.state === STATE.RUNNING ||
+      this.state === STATE.CONFIRM ||
+      this.state === STATE.NEED_IMPORT ||
+      this.state === STATE.CONFIRM_SAVE
+    );
   }
 
   _setState(next, message, extra = {}) {
@@ -158,6 +169,8 @@ class PipelineManager {
     const hadWork = this.isBusy() || this.pendingRequestId !== null || this.worker !== null;
     this._clearRunTimers();
     this.pendingImport = null;
+    // v1.1.3（r8）：切歌 / 重新识别时丢弃未确认的 draft，正式缓存不受影响
+    this.pendingDraft = null;
     this.currentEntry = null;
     this.currentOutDir = null;
     this.currentTrack = null;
@@ -184,13 +197,21 @@ class PipelineManager {
     this._pushLyrics(null);
   }
 
+  /** 当前悬浮窗是否正在展示可用歌词（units 非空） */
+  _hasShownLyrics() {
+    const lyrics = this.currentLyrics;
+    return !!(lyrics && Array.isArray(lyrics.units) && lyrics.units.length > 0);
+  }
+
   /**
    * SMTC 切歌时调用
    * @param {{title:string, artist:string, durationMs?:number, key:string}} track
    */
   handleTrack(track) {
     if (!track || !track.title) return;
-    if (track.key && track.key === this.lastHandledKey) return;
+    // v1.1.3（r10）：同 key 仅在「当前已在显示歌词」时才跳过。从 B 站等其他媒体来源切回时
+    // 主进程已清空歌词，此时必须重新走本地缓存加载，否则缓存歌词不再显示。
+    if (track.key && track.key === this.lastHandledKey && this._hasShownLyrics()) return;
 
     this.abortCurrent('切歌');
 
@@ -259,6 +280,80 @@ class PipelineManager {
     return null;
   }
 
+  /**
+   * 阶段 4-2：静默读取当前歌曲已有的歌词单元（供导入弹窗「从本地缓存载入预览列表」）
+   * 与 _loadLyricsCache 不同：未命中 / 损坏 / 读取异常一律静默返回 null，不写日志、不弹提示，
+   * 交由导入弹窗回退到 ASR 初始行，避免在手动重新识别场景重复打扰用户。
+   */
+  _peekLyricsCacheUnits(track) {
+    if (!this.lyricsCache || typeof this.lyricsCache.load !== 'function') return null;
+    if (!track || !track.title) return null;
+    try {
+      const result = this.lyricsCache.load(track);
+      if (result && result.ok && result.lyrics && Array.isArray(result.lyrics.units) && result.lyrics.units.length) {
+        return result.lyrics.units;
+      }
+    } catch (_) {
+      /* 静默：读取失败按无缓存处理 */
+    }
+    return null;
+  }
+
+  /**
+   * 阶段 4：准备「缓存歌词编辑」窗口数据（悬浮窗【修改】按钮入口）
+   * - 仅当当前歌曲存在有效本地缓存时返回数据；否则 { ok:false }（不打扰识别 / 正常流程）
+   * - 不改变流水线状态：缓存编辑窗口与识别 / 导入流程互不影响
+   * - 返回已缓存歌词单元（units），交由主进程打开独立单栏编辑窗口渲染
+   */
+  prepareCacheEdit(track) {
+    if (this.isBusy()) {
+      this.log('warn', `打开缓存编辑被忽略：当前任务进行中（${this.state}）`);
+      return { ok: false, reason: 'busy' };
+    }
+    if (!track || !track.title) {
+      this.log('warn', '打开缓存编辑失败：当前没有播放中的曲目');
+      return { ok: false, reason: 'no-track' };
+    }
+    const units = this._peekLyricsCacheUnits(track);
+    if (!units || !units.length) {
+      this.log('info', `打开缓存编辑跳过：未找到 ${track.title} 的本地缓存`);
+      return { ok: false, reason: 'no-cache' };
+    }
+    // 记录当前曲目，提交缓存编辑时按同一「歌名|歌手」主键写回
+    this.currentTrack = { title: track.title, artist: track.artist || '', durationMs: track.durationMs || 0 };
+    this.cacheTrack = { title: track.title, artist: track.artist || '' };
+    this.log('info', `打开缓存编辑：${track.title} - ${track.artist || '未知歌手'}，${units.length} 组`);
+    return { ok: true, title: track.title, artist: track.artist || '', units };
+  }
+
+  /**
+   * 阶段 4：提交缓存编辑窗口的全部改动（修改 / 删除 / 新增）
+   * - 复用 importer 解析校验标准文本（时间解析、格式校验与手动导入同一套），不重复开发解析逻辑
+   * - 复用 _saveLyricsCache 写入缓存 + _pushLyrics 刷新悬浮窗显示
+   */
+  saveCacheEdit(text) {
+    const parsed = importer.parseImportText(String(text || ''));
+    if (!parsed.ok) {
+      this.log('warn', `缓存编辑提交解析失败：${JSON.stringify(parsed.errors)}`);
+      return { ok: false, message: parsed.errors.map((e) => `第 ${e.line} 行：${e.message}`).join('；'), errors: parsed.errors };
+    }
+    const units = importer.groupsToUnits(parsed.groups);
+    const totalSubs = parsed.groups.reduce((acc, g) => acc + g.subs.length, 0);
+    const lyrics = {
+      units,
+      source: 'manual',
+      similarity: null,
+      stats: null,
+      removedLines: [],
+      mode: 'manual',
+      groups: parsed.groups.length,
+    };
+    this.log('info', `缓存编辑提交：${units.length} 组（主音轨 ${units.length}，副音轨 ${totalSubs}）`);
+    this._saveLyricsCache(lyrics, '缓存编辑提交');
+    this._pushLyrics(lyrics);
+    return { ok: true, unitCount: units.length };
+  }
+
   /** 命中缓存：直接驱动悬浮窗渲染，不启动 worker、不做搜索/分离/ASR */
   _applyCachedLyrics(track, result) {
     const lyrics = result.lyrics;
@@ -305,6 +400,15 @@ class PipelineManager {
     return true;
   }
 
+  /** 仅开发构建（未打包）为 true；正式包内所有调试环境变量失效 */
+  _devOnly() {
+    try {
+      return !!(this.deps && this.deps.app && this.deps.app.isPackaged === false);
+    } catch (_) {
+      return false;
+    }
+  }
+
   requestConfirm(entry) {
     this.currentTrack = { title: entry.title, artist: entry.artist, durationMs: entry.durationMs };
     this.currentEntry = entry;
@@ -313,7 +417,7 @@ class PipelineManager {
       ? { title: entry.cacheTrack.title, artist: entry.cacheTrack.artist }
       : { title: entry.title, artist: entry.artist };
 
-    if (process.env.PIPELINE_AUTO_CONFIRM === '1') {
+    if (this._devOnly() && process.env.PIPELINE_AUTO_CONFIRM === '1') {
       this.log('info', `PIPELINE_AUTO_CONFIRM=1，自动确认：${entry.title}`);
       const autoMode = process.env.PIPELINE_AUTO_MODE === 'lyrics-only' ? 'lyrics-only' : 'full';
       this._run(entry, autoMode);
@@ -335,6 +439,11 @@ class PipelineManager {
    * 处理确认弹窗的三个选项：no / lyrics-only / full
    */
   confirmAnswer(answer) {
+    // v1.1.3（r8）：覆盖确认弹窗只接受 overwrite / keep，其它答复（含 false）一律保留原缓存
+    if (this.state === STATE.CONFIRM_SAVE) {
+      this.resolveDraft(answer === 'overwrite' ? 'overwrite' : 'keep');
+      return;
+    }
     if (this.state !== STATE.CONFIRM || !this.currentEntry) return;
 
     const mode = answer === true ? 'full' : answer === 'lyrics-only' ? 'lyrics-only' : answer === 'full' ? 'full' : 'no';
@@ -580,8 +689,6 @@ class PipelineManager {
     const sentencesSame = aligned.stats.sentencesSame && std.lines.length > 0;
     if (sentencesSame) {
       const units = aligned.units;
-      this.log('info', `句数一致，对齐完成：${units.length} 个歌词单元`);
-      this._setState(STATE.DONE, `对齐完成：${units.length} 句`, { stage: 'done', percent: 1 });
       const lyrics = {
         units,
         source: search.source,
@@ -590,8 +697,41 @@ class PipelineManager {
         removedLines: search.removedLines || [],
         mode: 'auto',
       };
-      this._saveLyricsCache(lyrics, 'ASR 自动采用');
+      const track = this.cacheTrack || this.currentTrack || {};
+      const existingUnits = this._peekLyricsCacheUnits(track);
+
+      // v1.1.3（r8）：该曲尚无本地缓存时不打断，直接落库
+      if (!existingUnits || !existingUnits.length) {
+        this.log('info', `句数一致，对齐完成：${units.length} 个歌词单元`);
+        this._setState(STATE.DONE, `对齐完成：${units.length} 句`, { stage: 'done', percent: 1 });
+        this._saveLyricsCache(lyrics, 'ASR 自动采用');
+        this._pushLyrics(lyrics);
+        return;
+      }
+
+      // 已有缓存：结果只进 draft 内存预览，用户确认后才覆盖正式缓存
+      this.pendingDraft = {
+        lyrics,
+        track: { title: track.title || '', artist: track.artist || '' },
+        previousUnits: existingUnits,
+      };
+      this.log(
+        'info',
+        `句数一致，但 ${track.title || '未知歌曲'} 已有 ${existingUnits.length} 句缓存，进入待确认（未写入）`
+      );
+      this._setState(STATE.CONFIRM_SAVE, `识别完成，是否覆盖已有 ${existingUnits.length} 句缓存？`, {
+        stage: 'done',
+        percent: 1,
+      });
       this._pushLyrics(lyrics);
+      this.deps.openPrompt('confirm', {
+        confirmKind: 'save-overwrite',
+        title: track.title || '',
+        artist: track.artist || '',
+        cachedCount: existingUnits.length,
+        newCount: units.length,
+        source: search.source || '',
+      });
       return;
     }
 
@@ -606,6 +746,14 @@ class PipelineManager {
       asrText: (asr.segments || []).map((s, i) => `${i + 1}. [${s.start.toFixed(2)}-${s.end.toFixed(2)}] ${s.text}`).join('\n'),
       asrSentenceCount: (asr.segments || []).length,
       stdSentenceCount: std.lines.length,
+      // 阶段 4-1：结构化 ASR 分段，供导入弹窗生成「标准格式」初始预览行（纯增量，不影响原逻辑）
+      asrSegments: (asr.segments || []).map((s) => ({
+        startMs: Math.round((Number(s.start) || 0) * 1000),
+        endMs: Math.round((Number(s.end) || 0) * 1000),
+        text: String(s.text == null ? '' : s.text),
+      })),
+      // 阶段 4-2：若当前歌曲已有本地缓存，携带其歌词单元，供导入弹窗优先「从缓存加载预览列表」
+      cacheUnits: this._peekLyricsCacheUnits(this.cacheTrack || this.currentTrack) || null,
       searchInfo: {
         source: search.source || '',
         songTitle: search.songTitle || '',
@@ -615,7 +763,7 @@ class PipelineManager {
       },
     });
 
-    if (process.env.PIPELINE_AUTO_IMPORT) {
+    if (this._devOnly() && process.env.PIPELINE_AUTO_IMPORT) {
       const importPath = process.env.PIPELINE_AUTO_IMPORT;
       setTimeout(() => {
         try {
@@ -747,6 +895,7 @@ class PipelineManager {
     const totalSubs = parsed.groups.reduce((acc, g) => acc + g.subs.length, 0);
     this.log('info', `手动导入成功：${units.length} 组（主音轨 ${units.length}，副音轨 ${totalSubs}）`);
     this.pendingImport = null;
+
     this._setState(STATE.IDLE, '');
     const lyrics = {
       units,
@@ -765,6 +914,7 @@ class PipelineManager {
 
   cancelImport() {
     if (this.state !== STATE.NEED_IMPORT) return;
+
     this.log('info', '手动导入弹窗关闭，本次修改作废');
     const info = this.pendingImport;
     this.pendingImport = null;
@@ -774,9 +924,54 @@ class PipelineManager {
     if (reason) this.log('info', `取消原因：${reason}`);
   }
 
+  /**
+   * v1.1.3（r8）：结算识别结果 draft。
+   * - overwrite：由缓存层备份后原子写入正式缓存
+   * - keep（含点 X / 取消）：丢弃 draft，恢复展示原缓存，正式缓存文件保持不变
+   */
+  resolveDraft(action) {
+    const draft = this.pendingDraft;
+    if (!draft) {
+      this._setState(STATE.IDLE, '');
+      this.deps.closePrompt();
+      return;
+    }
+    this.pendingDraft = null;
+    const track = draft.track || {};
+    const label = `${track.title || '未知歌曲'} - ${track.artist || '未知歌手'}`;
+
+    if (action === 'overwrite') {
+      this.log('info', `用户确认覆盖已有缓存：${label}`);
+      this._saveLyricsCache(draft.lyrics, '识别结果确认覆盖');
+      this._pushLyrics(draft.lyrics);
+      this._setState(STATE.DONE, `已覆盖缓存：${draft.lyrics.units.length} 句`, { stage: 'done', percent: 1 });
+      this.deps.closePrompt();
+      return;
+    }
+
+    this.log('info', `用户选择保留原缓存，本次识别结果作废：${label}`);
+    const previous = Array.isArray(draft.previousUnits) ? draft.previousUnits : [];
+    this._pushLyrics({
+      units: previous,
+      source: 'cache',
+      similarity: null,
+      stats: null,
+      removedLines: [],
+      mode: 'manual',
+    });
+    this._setState(STATE.DONE, previous.length ? `已保留原缓存：${previous.length} 句` : '', {
+      stage: 'done',
+      percent: previous.length ? 1 : 0,
+    });
+    this.deps.closePrompt();
+  }
+
   /** 弹窗被系统关闭（点 X）时的统一入口 */
   handlePromptClosed() {
-    if (this.state === STATE.CONFIRM) {
+    if (this.state === STATE.CONFIRM_SAVE) {
+      this.log('info', '覆盖确认弹窗关闭，视为保留原缓存');
+      this.resolveDraft('keep');
+    } else if (this.state === STATE.CONFIRM) {
       this.log('info', '确认弹窗关闭，视为「否」');
       this.confirmAnswer(false);
     } else if (this.state === STATE.NEED_IMPORT) {

@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+    <title>缓存歌词编辑</title>
+    <link rel="stylesheet" href="cache-edit.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="titlebar">
+        <div class="title" id="editTitle">缓存歌词编辑</div>
+        <button class="close-btn" id="btnClose" title="关闭">✕</button>
+      </header>
+
+      <div class="meta">
+        <span class="track" id="editArtist">—</span>
+        <span class="count" id="editCount">0 行</span>
+      </div>
+
+      <div class="col-head">修改歌词文本 / 删除条目 · 点击下方「新增」添加歌词</div>
+
+      <div class="edit-list" id="editList"></div>
+      <div class="errors" id="editErrors"></div>
+
+      <div class="actions">
+        <button class="btn ghost" id="btnAdd" type="button">新增</button>
+        <div class="spacer"></div>
+        <button class="btn ghost" id="btnCancel" type="button">取消</button>
+        <button class="btn primary" id="btnConfirm" type="button">确认</button>
+      </div>
+    </div>
+
+    <!-- 独立新增弹窗 -->
+    <div class="modal" id="addModal" hidden>
+      <div class="modal-card">
+        <div class="modal-title">新增歌词</div>
+        <div class="modal-body">
+          <select class="field" id="addRole">
+            <option value="main">主音轨</option>
+            <option value="sub">副音轨</option>
+          </select>
+          <input class="field" id="addStart" type="text" spellcheck="false" placeholder="起始时间 00:00:00.00" />
+          <input class="field" id="addEnd" type="text" spellcheck="false" placeholder="结束时间（主音轨可空）" />
+          <input class="field" id="addText" type="text" spellcheck="false" placeholder="歌词文本（纯歌词，勿含时间标记）" />
+          <div class="add-hint" id="addHint"></div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn ghost" id="btnAddCancel" type="button">取消</button>
+          <button class="btn primary" id="btnAddConfirm" type="button">确定</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="cache-edit.js"></script>
+  </body>
+</html>

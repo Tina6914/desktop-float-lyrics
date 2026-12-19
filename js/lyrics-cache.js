@@ -23,6 +23,9 @@ const crypto = require('node:crypto');
 
 const CACHE_VERSION = 1;
 
+// v1.1.3（r8）：覆盖已有缓存前先备份原文件，每个主键最多保留的备份份数
+const MAX_BACKUPS = 5;
+
 function normalizeText(value) {
   return String(value == null ? '' : value).trim();
 }
@@ -176,6 +179,21 @@ class LyricsCache {
         return { ok: true, skipped: true, filePath, key, unitCount: units.length };
       }
 
+      // v1.1.3（r8）：覆盖已有缓存前先备份原文件；备份失败一律放弃写入，原缓存保持不变
+      let backupPath = '';
+      if (fs.existsSync(filePath)) {
+        const bk = this._backupFile(filePath);
+        if (!bk.ok) {
+          return {
+            ok: false,
+            reason: 'backup-failed',
+            message: `备份原缓存失败，未写入：${bk.message}`,
+            filePath,
+          };
+        }
+        backupPath = bk.path;
+      }
+
       // 原子写入：先写临时文件 -> 回读校验 -> 原子 rename 覆盖；任一步失败均保留旧缓存
       const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now().toString(36)}-${crypto
         .randomBytes(4)
@@ -204,7 +222,7 @@ class LyricsCache {
         return { ok: false, reason: io.kind, message: `写入缓存失败：${io.message}`, code: io.code };
       }
 
-      return { ok: true, filePath, key, unitCount: units.length };
+      return { ok: true, filePath, key, unitCount: units.length, backupPath };
     } finally {
       this._writingKeys.delete(key);
     }
@@ -247,6 +265,41 @@ class LyricsCache {
     const invalid = validateUnits(rec.units);
     if (invalid) return { ok: false, message: `回读歌词结构非法：${invalid}` };
     return { ok: true };
+  }
+
+  /**
+   * v1.1.3（r8）：覆盖前备份原缓存，命名为 `<缓存文件名>.bak-<时间戳>`。
+   * 备份失败返回 ok:false，调用方必须放弃写入以保留原文件。
+   */
+  _backupFile(filePath) {
+    try {
+      const stamp = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`;
+      const backupPath = `${filePath}.bak-${stamp}`;
+      fs.copyFileSync(filePath, backupPath);
+      this._pruneBackups(path.dirname(filePath), path.basename(filePath));
+      return { ok: true, path: backupPath };
+    } catch (err) {
+      const io = classifyIoError(err);
+      return { ok: false, message: io.message };
+    }
+  }
+
+  /** 只清理本类自己生成的 `<base>.bak-*`，保留最近 MAX_BACKUPS 份；绝不触碰 .json 缓存本体 */
+  _pruneBackups(dir, base) {
+    try {
+      const prefix = `${base}.bak-`;
+      const names = fs
+        .readdirSync(dir)
+        .filter((n) => n.startsWith(prefix))
+        .sort();
+      const excess = names.length - MAX_BACKUPS;
+      if (excess <= 0) return;
+      for (const stale of names.slice(0, excess)) {
+        this._safeUnlink(path.join(dir, stale));
+      }
+    } catch (_) {
+      /* 清理失败不影响本次写入 */
+    }
   }
 
   _safeUnlink(filePath) {
@@ -338,6 +391,54 @@ class LyricsCache {
         cachedAt: normalizeText(record.savedAt),
       },
     };
+  }
+
+  /**
+   * 阶段 4-1：基础缓存查询——列出所有已保存的歌曲缓存条目
+   * - 扫描缓存目录下所有 .json 文件，逐条读取并做基础校验
+   * - 损坏 / 非法 / 版本不符 / 主键与文件名不一致的条目直接跳过，不影响其它条目
+   * - 只返回摘要（歌名 / 歌手 / 单元数 / 来源 / 保存时间），不含完整歌词单元
+   * - 本方法不抛异常：目录读取失败时返回 ok=false 与 entries=[]
+   * @returns {{ok:boolean, entries:Array, count?:number, reason?:string, message?:string, code?:string}}
+   */
+  list() {
+    let names = [];
+    try {
+      names = fs.readdirSync(this.dir);
+    } catch (err) {
+      const io = classifyIoError(err);
+      return { ok: false, reason: io.kind, message: io.message, code: io.code, entries: [] };
+    }
+
+    const entries = [];
+    for (const name of names) {
+      if (!String(name).toLowerCase().endsWith('.json')) continue;
+      const filePath = path.join(this.dir, name);
+      const rec = this._readRecordQuiet(filePath);
+      if (!rec) continue;
+      if (!('key' in rec) || !('units' in rec)) continue;
+      if (rec.version !== CACHE_VERSION) continue;
+      if (!Array.isArray(rec.units)) continue;
+      const invalid = validateUnits(rec.units);
+      if (invalid) continue;
+      // 主键与文件名必须一致，跳过被篡改/串歌的异常条目
+      if (this.pathOf(rec.key) !== filePath) continue;
+
+      entries.push({
+        key: normalizeText(rec.key),
+        title: normalizeText(rec.title),
+        artist: normalizeText(rec.artist),
+        unitCount: rec.units.length,
+        source: normalizeText(rec.source),
+        mode: normalizeText(rec.mode),
+        savedAt: normalizeText(rec.savedAt),
+        filePath,
+      });
+    }
+
+    // 按保存时间倒序（最新在前），时间缺失的排最后
+    entries.sort((a, b) => String(b.savedAt).localeCompare(String(a.savedAt)));
+    return { ok: true, entries, count: entries.length };
   }
 }
 

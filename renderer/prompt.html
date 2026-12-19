@@ -14,7 +14,7 @@
     </header>
 
     <section class="view" id="confirmView">
-      <p class="question">是否为本曲生成对齐歌词？</p>
+      <p class="question" id="confirmQuestion">是否为本曲生成对齐歌词？</p>
       <div class="track-line" id="confirmTrack">—</div>
       <div class="path-line" id="confirmPath"></div>
       <div class="actions">
@@ -22,28 +22,60 @@
         <button class="btn ghost" id="btnLyricsOnly">仅获取歌词</button>
         <button class="btn primary" id="btnYes">是</button>
       </div>
-      <p class="hint">「否」不做任何处理；「仅获取歌词」只执行歌词搜索与清洗，跳过人声分离、ASR 和对齐；「是」执行完整流程（搜索 → 人声分离 → ASR → 对齐）。</p>
+      <p class="hint" id="confirmHint">「否」不做任何处理；「仅获取歌词」只执行歌词搜索与清洗，跳过人声分离、ASR 和对齐；「是」执行完整流程（搜索 → 人声分离 → ASR → 对齐）。</p>
     </section>
 
-    <section class="view" id="importView" hidden>
+    <section class="view view-import" id="importView" hidden>
       <div class="meta" id="importMeta">—</div>
-      <div class="panes">
-        <div class="pane">
-          <div class="pane-title">ASR 原始识别（仅供参考）</div>
-          <pre class="asr-text" id="asrText"></pre>
-        </div>
-        <div class="pane">
-          <div class="pane-title">
-            手动导入歌词单元
-            <span class="pane-sub">主音轨 [00:00:00.00] 文本　/　副音轨 [00:00:01.00] 文本 [00:00:04.00]　/　空行分组</span>
+
+      <div class="editor">
+        <!-- 左侧：标准格式预览区（单行改文字 / 删行 / 新增 / 粘贴歌词文本） -->
+        <div class="editor-col preview-col">
+          <div class="col-head">
+            <span class="col-title">标准格式预览</span>
+            <span class="col-sub">改时间 / 改文字 / 删除 / 新增 · 可粘贴歌词</span>
+            <span class="col-count" id="previewCount">0 行</span>
           </div>
-          <textarea class="import-text" id="importText" spellcheck="false" placeholder="主音轨 [00:00:00.00] 第一句歌词&#10;副音轨 [00:00:02.00] 和声句 [00:00:05.00]&#10;&#10;副音轨 [00:00:06.00] 纯副音轨组 [00:00:08.00]"></textarea>
+
+          <!-- 阶段 4-2：新增歌词行表单（点击底部「新增行」展开；时间/角色在此填写，不改已有行时间轴） -->
+          <div class="add-row-form" id="addRowForm" hidden>
+            <select class="add-select" id="addRole">
+              <option value="main">主音轨</option>
+              <option value="sub">副音轨</option>
+            </select>
+            <input class="add-time" id="addStart" type="text" spellcheck="false" placeholder="起始 00:00:00.00" />
+            <input class="add-time" id="addEnd" type="text" spellcheck="false" placeholder="结束(可空)" />
+            <input class="add-text" id="addText" type="text" spellcheck="false" placeholder="歌词文本" />
+            <button class="mini-add ok" id="btnAddConfirm" type="button">加入</button>
+            <button class="mini-add" id="btnAddCancel" type="button">取消</button>
+          </div>
+          <div class="add-hint" id="addHint"></div>
+
+          <div class="preview-list" id="previewList"></div>
+        </div>
+
+        <!-- 右侧：导入输入框（支持 Ctrl+V 粘贴） -->
+        <div class="editor-col import-col">
+          <div class="col-head">
+            <span class="col-title">导入 / 修正片段</span>
+            <span class="col-sub">支持 Ctrl+V 粘贴</span>
+          </div>
+          <textarea class="import-text" id="importText" spellcheck="false"
+            placeholder="粘贴或输入标准格式歌词片段：&#10;主音轨 [00:00:01.00] 歌词文本 [00:00:03.00]（结束时间可选）&#10;副音轨 [00:00:02.00] 和声文本 [00:00:05.00]&#10;（空行分组）"></textarea>
+          <div class="buffer-hint" id="bufferHint"></div>
         </div>
       </div>
+
       <div class="errors" id="errors"></div>
+
       <div class="actions">
-        <button class="btn ghost" id="btnCancel">取消（不保存）</button>
-        <button class="btn primary" id="btnSubmit">提交导入</button>
+        <button class="btn primary" id="btnConfirm">确认</button>
+        <button class="btn ghost" id="btnRefresh">刷新</button>
+        <button class="btn ghost" id="btnReset">重置</button>
+        <button class="btn ghost" id="btnAddRow">新增行</button>
+        <div class="actions-spacer"></div>
+        <button class="btn ghost" id="btnCancel">取消</button>
+        <button class="btn ghost" id="btnImport">导入</button>
       </div>
     </section>
   </div>
