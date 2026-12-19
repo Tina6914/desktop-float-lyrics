@@ -8,3 +8,21 @@ __pycache__/
 *.log
 .DS_Store
 Thumbs.db
+# 安装包
+*.exe
+*.msi
+*.dmg
+*.deb
+*.rpm
+
+# 歌词缓存、本地用户数据
+lyrics-cache/
+*.local.json
+.temp/
+tmp/
+
+# 编辑器配置
+.idea/
+.vscode/
+*.swp
+*.swo
