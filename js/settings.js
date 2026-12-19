@@ -14,7 +14,20 @@ const DEFAULTS = {
   separateVocals: true,
   lyricsSimilarityThreshold: 0.35,
   announceUnknownLibrary: false,
+  // v1.4：关闭窗口行为。tray=最小化到托盘（默认，保持原有逻辑），exitApp=完全退出程序
+  closeWindowAction: 'tray',
 };
+
+// v1.4：合法取值白名单，其余一律回退默认值
+const CLOSE_ACTIONS = ['tray', 'exitApp'];
+
+/**
+ * v1.4：归一化「关闭窗口行为」。
+ * 旧版本没有该字段、字段值非法（含配置损坏产生的脏值）时一律回退 tray，不抛错、不影响现有用户。
+ */
+function normalizeCloseWindowAction(value) {
+  return CLOSE_ACTIONS.indexOf(value) !== -1 ? value : 'tray';
+}
 
 class SettingsStore {
   constructor(userDataDir) {
@@ -46,13 +59,18 @@ class SettingsStore {
   }
 
   get(key) {
+    // v1.4：读取时归一化；内存中修正非法值，但不主动重写用户配置文件
+    if (key === 'closeWindowAction') {
+      return normalizeCloseWindowAction(this.data[key]);
+    }
     return this.data[key];
   }
 
   set(key, value) {
-    this.data[key] = value;
+    const next = key === 'closeWindowAction' ? normalizeCloseWindowAction(value) : value;
+    this.data[key] = next;
     this.save();
-    return value;
+    return next;
   }
 
   toggle(key) {
@@ -64,4 +82,4 @@ class SettingsStore {
   }
 }
 
-module.exports = { SettingsStore, DEFAULTS };
+module.exports = { SettingsStore, DEFAULTS, CLOSE_ACTIONS, normalizeCloseWindowAction };

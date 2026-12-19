@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <title>设置</title>
+  <link rel="stylesheet" href="settings.css" />
+</head>
+<body>
+  <div class="card">
+    <header class="head">
+      <div class="title-wrap">
+        <div class="app-title">桌面悬浮歌词</div>
+        <div class="app-sub">应用设置</div>
+      </div>
+      <button class="icon-btn" id="closeBtn" type="button" title="关闭">✕</button>
+    </header>
+
+    <section class="group">
+      <div class="row">
+        <label class="row-label" for="closeActionSelect">关闭窗口行为</label>
+        <div class="select-wrap">
+          <select class="row-select" id="closeActionSelect">
+            <option value="tray">最小化到托盘</option>
+            <option value="exitApp">完全退出程序</option>
+          </select>
+          <span class="select-arrow" aria-hidden="true">▾</span>
+        </div>
+      </div>
+      <p class="desc" id="closeActionDesc"></p>
+    </section>
+
+    <footer class="foot">
+      <span class="hint" id="closeActionHint"></span>
+      <span class="save-state" id="saveState"></span>
+    </footer>
+  </div>
+  <script src="settings.js"></script>
+</body>
+</html>

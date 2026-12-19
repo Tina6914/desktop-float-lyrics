@@ -66,6 +66,29 @@ contextBridge.exposeInMainWorld('lyricsAPI', {
   },
 
   /**
+   * v1.4：应用设置（当前仅「关闭窗口行为」tray / exitApp）
+   */
+  settings: {
+    getCloseAction() {
+      return ipcRenderer.invoke('settings:close-action');
+    },
+    setCloseAction(value) {
+      return ipcRenderer.invoke('settings:close-action', value);
+    },
+    // v1.4：订阅「关闭窗口行为」变更，悬浮窗据此实时切换关闭按钮提示文案
+    onChanged(callback) {
+      return subscribe('settings:changed', callback);
+    },
+  },
+
+  // v1.4：设置窗口自身控制
+  settingsWindow: {
+    close() {
+      ipcRenderer.send('settings:close');
+    },
+  },
+
+  /**
    * 弹窗窗口 API（确认 / 手动导入）
    */
   prompt: {

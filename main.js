@@ -59,6 +59,8 @@ let lyricsCache = null;
 // v1.2：本地简易更新
 let updater = null;
 let updateWindow = null;
+// v1.4：设置窗口（关闭窗口行为）
+let settingsWindow = null;
 
 let currentTrackKey = '';
 let state = emptyState('none');
@@ -273,6 +275,43 @@ function startBridge() {
   });
 }
 
+/* ---------------- v1.4 关闭窗口行为 ---------------- */
+
+/**
+ * 读取「关闭窗口行为」配置。配置未就绪、读取异常或值非法时一律按 tray 处理，
+ * 保证旧版本 settings.json（无该字段）与损坏配置都不报错、行为不变。
+ */
+function resolveCloseWindowAction() {
+  if (!settings || typeof settings.get !== 'function') return 'tray';
+  try {
+    return settings.get('closeWindowAction') === 'exitApp' ? 'exitApp' : 'tray';
+  } catch (_) {
+    return 'tray';
+  }
+}
+
+/**
+ * 完全退出程序：先关闭其余窗口并移除托盘图标，再走 app.quit()。
+ * 流水线收尾与 SMTC 桥子进程终止仍由既有 before-quit 统一处理，不重复实现。
+ */
+function quitApp() {
+  isQuitting = true;
+  if (promptWindow && !promptWindow.isDestroyed()) promptWindow.destroy();
+  if (cacheWindow && !cacheWindow.isDestroyed()) cacheWindow.destroy();
+  if (cacheEditWindow && !cacheEditWindow.isDestroyed()) cacheEditWindow.destroy();
+  if (updateWindow && !updateWindow.isDestroyed()) updateWindow.destroy();
+  if (settingsWindow && !settingsWindow.isDestroyed()) settingsWindow.destroy();
+  if (tray) {
+    try {
+      tray.destroy();
+    } catch (_) {
+      /* ignore */
+    }
+    tray = null;
+  }
+  app.quit();
+}
+
 /* ---------------- 悬浮窗 ---------------- */
 
 function createWindow() {
@@ -326,10 +365,14 @@ function createWindow() {
 
 
   mainWindow.on('close', (event) => {
-    if (!isQuitting) {
-      event.preventDefault();
-      mainWindow.hide();
+    if (isQuitting) return;
+    event.preventDefault();
+    // v1.4：按设置分支——exitApp 走完整退出流程；tray 保持原有「隐藏到托盘」逻辑
+    if (resolveCloseWindowAction() === 'exitApp') {
+      quitApp();
+      return;
     }
+    mainWindow.hide();
   });
 }
 
@@ -657,6 +700,57 @@ async function chooseUpdateSource() {
   return { ok: true, sourceDir: selected };
 }
 
+/* ---------------- 设置窗口（v1.4） ---------------- */
+
+function openSettingsWindow() {
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    settingsWindow.show();
+    settingsWindow.focus();
+    return;
+  }
+
+  settingsWindow = new BrowserWindow({
+    width: 460,
+    height: 268,
+    show: false,
+    frame: false,
+    transparent: false,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: false,
+    backgroundColor: '#10141c',
+    title: '设置',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  settingsWindow.loadFile(path.join(__dirname, 'renderer', 'settings.html'));
+  settingsWindow.once('ready-to-show', () => {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.show();
+      settingsWindow.focus();
+    }
+  });
+  settingsWindow.on('closed', () => {
+    settingsWindow = null;
+  });
+}
+
+function closeSettingsWindow() {
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    const win = settingsWindow;
+    settingsWindow = null;
+    win.destroy();
+  }
+}
+
 /* ---------------- 托盘 ---------------- */
 
 function currentTrackForPipeline() {
@@ -751,6 +845,8 @@ function buildTrayMenu() {
       },
     },
     { type: 'separator' },
+    // v1.4：设置入口（原有「显示/隐藏窗口」「退出程序」保持不变，托盘退出仍是完整退出）
+    { label: '设置…', click: () => openSettingsWindow() },
     { label: '显示/隐藏窗口', click: toggleWindow },
     {
       label: '退出程序',
@@ -790,7 +886,13 @@ if (!gotLock) {
   });
 
   ipcMain.on('window:hide', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    // v1.4：悬浮窗关闭按钮（✕）同样遵循「关闭窗口行为」设置，实时生效无需重启
+    if (resolveCloseWindowAction() === 'exitApp') {
+      quitApp();
+      return;
+    }
+    mainWindow.hide();
   });
 
   // 悬浮窗「识别」按钮触发入口：改为 handle 返回结构化结果，供渲染层区分失败原因并提示（业务逻辑不变）
@@ -1020,6 +1122,23 @@ if (!gotLock) {
     }, 900);
 
     return { ok: true, stage: 'prepared', mode: kind, message: '准备安装…' };
+  });
+
+  // v1.4：读取 / 写入「关闭窗口行为」。不传 value 即读取；写入时由 SettingsStore 归一化非法值
+  ipcMain.handle('settings:close-action', (_event, value) => {
+    if (!settings) return { ok: false, reason: 'not-ready', action: 'tray' };
+    if (value === undefined) return { ok: true, action: resolveCloseWindowAction() };
+    settings.set('closeWindowAction', value);
+    const action = settings.get('closeWindowAction');
+    // v1.4：广播给悬浮窗，让右上角关闭按钮的提示文案随配置动态适配，无需重启
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('settings:changed', { closeWindowAction: action });
+    }
+    return { ok: true, action };
+  });
+
+  ipcMain.on('settings:close', () => {
+    closeSettingsWindow();
   });
 
   ipcMain.on('update:dismiss', () => {

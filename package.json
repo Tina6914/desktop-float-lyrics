@@ -1,7 +1,7 @@
 {
   "name": "desktop-float-lyrics",
-  "version": "1.3.0",
-  "description": "Windows 桌面悬浮歌词（v1.3：进度条同步阈值按播放状态区分，播放态保持 1 秒、暂停等非播放态收紧到 100 毫秒，暂停态微拖也能即时同步歌词）",
+  "version": "1.4.0",
+  "description": "Windows 桌面悬浮歌词（v1.4：新增独立设置窗口与「关闭窗口行为」选项（最小化到托盘 / 完全退出程序），实时生效、旧配置默认回退托盘，悬浮窗关闭提示动态适配）",
   "main": "main.js",
   "author": "local",
   "license": "MIT",

@@ -594,6 +594,23 @@ if (window.lyricsAPI) {
     els.hideBtn.addEventListener('click', () => window.lyricsAPI.hideWindow());
   }
 
+  // v1.4：关闭按钮提示文案随「关闭窗口行为」动态适配——tray 显示「隐藏到托盘」，exitApp 显示「退出程序」
+  function applyCloseWindowHint(action) {
+    if (!els.hideBtn) return;
+    els.hideBtn.title = action === 'exitApp' ? '退出程序' : '隐藏到托盘';
+  }
+
+  if (window.lyricsAPI.settings) {
+    if (typeof window.lyricsAPI.settings.getCloseAction === 'function') {
+      Promise.resolve(window.lyricsAPI.settings.getCloseAction())
+        .then((res) => applyCloseWindowHint(res && res.action))
+        .catch(() => applyCloseWindowHint('tray'));
+    }
+    if (typeof window.lyricsAPI.settings.onChanged === 'function') {
+      window.lyricsAPI.settings.onChanged((data) => applyCloseWindowHint(data && data.closeWindowAction));
+    }
+  }
+
   if (els.editBtn && window.lyricsAPI.cache && typeof window.lyricsAPI.cache.openEdit === 'function') {
     els.editBtn.addEventListener('click', () => window.lyricsAPI.cache.openEdit());
   }
