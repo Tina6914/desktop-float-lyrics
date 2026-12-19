@@ -1,7 +1,7 @@
 {
   "name": "desktop-float-lyrics",
-  "version": "1.1.3",
-  "description": "Windows 桌面悬浮歌词（v1.1.3：识别结果改为 draft 二次确认 + 缓存覆盖前备份、拖动进度条即时同步、媒体来源切回后可重新命中缓存、编辑框粘贴按光标插入）",
+  "version": "1.3.0",
+  "description": "Windows 桌面悬浮歌词（v1.3：进度条同步阈值按播放状态区分，播放态保持 1 秒、暂停等非播放态收紧到 100 毫秒，暂停态微拖也能即时同步歌词）",
   "main": "main.js",
   "author": "local",
   "license": "MIT",

@@ -426,9 +426,10 @@ console.log('\n== E. SMTC 桥拖动跳变上报（r9，静态断言）==');
 
 const bridgeSrc = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'smtc-bridge.ps1'), 'utf8');
 
-check('E1 新增位置跳变检测变量与阈值', () => {
+check('E1 位置跳变检测变量与分状态阈值（v1.2：playing 1000 / 暂停 100）', () => {
   assert.ok(/\$lastReportedPos\s*=\s*-1/.test(bridgeSrc), '缺少 $lastReportedPos 初始化');
-  assert.ok(/\$jumpThresholdMs\s*=\s*1000/.test(bridgeSrc), '缺少 $jumpThresholdMs = 1000');
+  assert.ok(/\$jumpThresholdPlayingMs\s*=\s*1000/.test(bridgeSrc), '缺少 $jumpThresholdPlayingMs = 1000');
+  assert.ok(/\$jumpThresholdPausedMs\s*=\s*100/.test(bridgeSrc), '缺少 $jumpThresholdPausedMs = 100');
 });
 
 check('E2 常规 tick 上报间隔仍为 1000ms 且限 playing（未被顺手改动）', () => {
@@ -438,11 +439,15 @@ check('E2 常规 tick 上报间隔仍为 1000ms 且限 playing（未被顺手改
   );
 });
 
-check('E3 跳变分支不受播放状态限制（暂停态拖动也能上报）', () => {
-  const m = bridgeSrc.match(/\} elseif \(\$lastReportedPos -ge 0[^\n]*\n/);
+check('E3 跳变分支不被限定 playing，且阈值按播放状态取值', () => {
+  const m = bridgeSrc.match(/\} elseif \(\$lastReportedPos -ge 0\)[\s\S]*?\n        \}/);
   assert.ok(m, '未找到位置跳变 elseif 分支');
-  assert.ok(!/playing/.test(m[0]), '跳变分支不应限定 playing');
-  assert.ok(m[0].includes('$jumpThresholdMs'), '跳变分支应使用阈值变量');
+  assert.ok(!/\$status -eq 'playing' -and \(\$nowMs/.test(m[0]), '跳变分支不应照搬常规 tick 的 playing 限定');
+  assert.ok(
+    m[0].includes('$jumpThresholdPlayingMs') && m[0].includes('$jumpThresholdPausedMs'),
+    '跳变分支应按状态在两个阈值间取值'
+  );
+  assert.ok(/if \(\[Math\]::Abs\(\$positionMs - \$lastReportedPos\) -ge \$jumpThresholdMs\)/.test(m[0]), '跳变判定应使用阈值变量');
 });
 
 check('E4 三个上报分支均同步 $lastReportedPos（避免重复刷屏）', () => {

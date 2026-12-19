@@ -10,6 +10,7 @@ __pycache__/
 Thumbs.db
 # 安装包
 *.exe
+*.blockmap
 *.msi
 *.dmg
 *.deb
@@ -24,5 +25,6 @@ tmp/
 # 编辑器配置
 .idea/
 .vscode/
+.dumate/
 *.swp
 *.swo

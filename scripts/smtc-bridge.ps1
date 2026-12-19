@@ -86,7 +86,10 @@ $lastTickAt = 0
 $consecutiveErrors = 0
 # v1.1.3（r9）：记录最近一次上报的播放位置，用于检测拖动进度条造成的位置跳变（拖动不改变会话签名）
 $lastReportedPos = -1
-$jumpThresholdMs = 1000
+# v1.2：跳变阈值按播放状态区分。正常播放时位置每轮询自然前进约 300ms，阈值取 1000ms 才不会每轮都触发上报；
+# 暂停等非播放状态下播放器不会自行推进，位置变化只可能来自拖动，阈值取 100ms 即可即时同步
+$jumpThresholdPlayingMs = 1000
+$jumpThresholdPausedMs = 100
 
 while ($true) {
     $session = $null
@@ -191,15 +194,19 @@ while ($true) {
             }
             $lastTickAt = $nowMs
             $lastReportedPos = $positionMs
-        } elseif ($lastReportedPos -ge 0 -and [Math]::Abs($positionMs - $lastReportedPos) -ge $jumpThresholdMs) {
+        } elseif ($lastReportedPos -ge 0) {
             # v1.1.3（r9）：拖动进度条时签名不变，playing / paused 状态下都需把新位置立即上报，否则歌词停留在旧句子
-            Write-JsonLine @{
-                event      = 'tick'
-                positionMs = [int][Math]::Round($positionMs)
-                sampleTime = $nowMs
+            # v1.2：上报阈值按状态取值——playing 用 1000ms（避免自然播放位移每轮都上报），暂停等非播放态用 100ms
+            if ($status -eq 'playing') { $jumpThresholdMs = $jumpThresholdPlayingMs } else { $jumpThresholdMs = $jumpThresholdPausedMs }
+            if ([Math]::Abs($positionMs - $lastReportedPos) -ge $jumpThresholdMs) {
+                Write-JsonLine @{
+                    event      = 'tick'
+                    positionMs = [int][Math]::Round($positionMs)
+                    sampleTime = $nowMs
+                }
+                $lastTickAt = $nowMs
+                $lastReportedPos = $positionMs
             }
-            $lastTickAt = $nowMs
-            $lastReportedPos = $positionMs
         }
     } catch {
         $consecutiveErrors++
