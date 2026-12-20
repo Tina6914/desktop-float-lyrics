@@ -625,9 +625,31 @@ function closeUpdateWindow() {
   }
 }
 
-/** 启动后延迟异步检查：发现新版本才弹窗，不阻塞主界面、不静默下载 */
+/**
+ * 启动后延迟异步检查：发现新版本才弹窗，不阻塞主界面、不静默下载。
+ * v1.5：设置页可关闭自动检查；配置了更新源地址则走远程清单，
+ * 地址未配置 / 网络不通 / 清单非法一律静默终止，不弹任何报错、不影响正常使用。
+ */
 function autoCheckForUpdate() {
   if (!updater) return;
+  try {
+    if (!updater.isAutoCheckEnabled()) return;
+    const manifestUrl = updater.resolveManifestUrl();
+    if (manifestUrl) {
+      Promise.resolve()
+        .then(() => updater.checkRemote(manifestUrl))
+        .then((info) => {
+          if (info && info.ok && info.hasUpdate) openUpdateWindow();
+        })
+        .catch((err) => {
+          console.error('[update] 自动检查更新失败:', err && err.message);
+        });
+      return;
+    }
+  } catch (err) {
+    console.error('[update] 自动检查更新失败:', err && err.message);
+    return;
+  }
   let info;
   try {
     info = updater.check();
@@ -711,7 +733,7 @@ function openSettingsWindow() {
 
   settingsWindow = new BrowserWindow({
     width: 460,
-    height: 268,
+    height: 424,
     show: false,
     frame: false,
     transparent: false,
@@ -1027,18 +1049,23 @@ if (!gotLock) {
 
   ipcMain.handle('update:source', () => {
     if (!updater) return { ok: false, reason: 'not-ready', message: '更新服务未就绪' };
+    const manifestUrl = updater.resolveManifestUrl();
     return {
       ok: true,
       currentVersion: updater.getCurrentVersion(),
       mode: updater.getMode(),
+      // v1.5：已配置更新源地址时走远程，否则沿用原有本地 / 局域网目录源
+      sourceKind: manifestUrl ? 'remote' : 'local',
+      sourceUrl: manifestUrl,
       sourceDir: updater.resolveSourceDir(),
+      autoCheckEnabled: updater.isAutoCheckEnabled(),
     };
   });
 
-  ipcMain.handle('update:check', () => {
+  ipcMain.handle('update:check', async () => {
     if (!updater) return { ok: false, reason: 'not-ready', message: '更新服务未就绪' };
     try {
-      return updater.check();
+      return await updater.checkAuto();
     } catch (err) {
       return { ok: false, reason: 'error', message: err && err.message ? err.message : String(err) };
     }
@@ -1051,7 +1078,7 @@ if (!gotLock) {
 
     let info;
     try {
-      info = updater.check();
+      info = await updater.checkAuto();
     } catch (err) {
       return { ok: false, reason: 'error', message: err && err.message ? err.message : String(err) };
     }
@@ -1062,15 +1089,32 @@ if (!gotLock) {
       return { ok: false, reason: 'no-update', message: '当前已是最新版本' };
     }
 
-    const manifestResult = updater.readManifest(info.sourceDir);
-    if (!manifestResult.ok) {
-      return { ok: false, reason: manifestResult.reason, message: manifestResult.message };
-    }
-
     const kind = info.mode === 'portable' ? 'portable' : 'installer';
-    const staged = updater.stage(manifestResult.manifest, info.sourceDir, kind);
+    let staged;
+    if (info.sourceKind === 'remote') {
+      if (!info.manifest) {
+        return { ok: false, reason: 'invalid-manifest', message: '未能读取更新清单，已终止更新' };
+      }
+      // v1.5：远程下载安装包到系统临时目录，边下边算 SHA-256；失败即丢弃半截文件，旧版继续运行
+      staged = await updater.stageRemote(info.manifest, info.sourceUrl, kind, (prog) => {
+        if (updateWindow && !updateWindow.isDestroyed()) {
+          updateWindow.webContents.send('update:status', {
+            stage: 'downloading',
+            loaded: prog.loaded,
+            total: prog.total,
+            fileName: prog.fileName,
+          });
+        }
+      });
+    } else {
+      const manifestResult = updater.readManifest(info.sourceDir);
+      if (!manifestResult.ok) {
+        return { ok: false, reason: manifestResult.reason, message: manifestResult.message };
+      }
+      staged = updater.stage(manifestResult.manifest, info.sourceDir, kind);
+    }
     if (!staged.ok) {
-      // 复制 / 校验失败：旧版继续运行，不退出、不替换任何文件
+      // 下载 / 复制 / 校验失败：旧版继续运行，不退出、不替换任何文件
       return { ok: false, reason: staged.reason, message: staged.message };
     }
 
@@ -1135,6 +1179,29 @@ if (!gotLock) {
       mainWindow.webContents.send('settings:changed', { closeWindowAction: action });
     }
     return { ok: true, action };
+  });
+
+  // v1.5：读取 / 写入「自动更新检查」开关与「更新源地址」。不传 payload 即读取；写入由 SettingsStore 归一化非法值
+  ipcMain.handle('settings:update-config', (_event, payload) => {
+    if (!settings) return { ok: false, reason: 'not-ready', enabled: true, url: '' };
+    if (payload === undefined) {
+      return { ok: true, enabled: settings.get('updateCheckEnabled') !== false, url: settings.get('updateSourceUrl') || '' };
+    }
+    if (payload && typeof payload === 'object') {
+      if (payload.enabled !== undefined) settings.set('updateCheckEnabled', payload.enabled);
+      if (payload.url !== undefined) settings.set('updateSourceUrl', payload.url);
+    }
+    const enabled = settings.get('updateCheckEnabled') !== false;
+    const url = settings.get('updateSourceUrl') || '';
+    // 广播完整设置快照：悬浮窗据此维持 ✕ 提示语义，其它窗口据此刷新更新配置
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('settings:changed', {
+        closeWindowAction: settings.get('closeWindowAction'),
+        updateCheckEnabled: enabled,
+        updateSourceUrl: url,
+      });
+    }
+    return { ok: true, enabled, url };
   });
 
   ipcMain.on('settings:close', () => {

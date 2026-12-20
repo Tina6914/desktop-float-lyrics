@@ -79,6 +79,13 @@ contextBridge.exposeInMainWorld('lyricsAPI', {
     onChanged(callback) {
       return subscribe('settings:changed', callback);
     },
+    // v1.5：自动更新检查开关与更新源地址
+    getUpdateConfig() {
+      return ipcRenderer.invoke('settings:update-config');
+    },
+    setUpdateConfig(payload) {
+      return ipcRenderer.invoke('settings:update-config', payload);
+    },
   },
 
   // v1.4：设置窗口自身控制

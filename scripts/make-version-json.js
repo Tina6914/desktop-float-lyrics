@@ -27,6 +27,9 @@ function parseArgs(argv) {
     else if (key === '--version') out.version = argv[++i];
     else if (key === '--changelog-file') out.changelogFile = argv[++i];
     else if (key === '--notify-on-mismatch') out.notifyOnMismatch = true;
+    // v1.5：可选的安装包公网直链（不传则字段缺失，清单结构与旧版完全一致）
+    else if (key === '--download-url') out.downloadUrl = argv[++i];
+    else if (key === '--portable-download-url') out.portableDownloadUrl = argv[++i];
   }
   return out;
 }
@@ -97,10 +100,18 @@ function main() {
     manifest.notifyOnMismatch = true;
   }
 
+  // v1.5：远程更新源可直接给出安装包下载地址；缺省时更新器按清单地址同目录拼接
+  if (args.downloadUrl) {
+    manifest.downloadUrl = args.downloadUrl;
+  }
+
   if (fs.existsSync(portablePath)) {
     manifest.portablePath = portableName;
     manifest.portableSize = fs.statSync(portablePath).size;
     manifest.portableSha256 = sha256File(portablePath);
+    if (args.portableDownloadUrl) {
+      manifest.portableDownloadUrl = args.portableDownloadUrl;
+    }
   }
 
   const outPath = path.join(dir, 'version.json');

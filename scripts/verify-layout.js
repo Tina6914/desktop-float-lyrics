@@ -6,7 +6,7 @@
  * 使用真实 renderer/index.html + style.css + renderer.js，配合专用 mock preload，
  * 在独立临时 userData 下用 Electron 加载并断言：
  *   - 主歌词 24px / 行高 1.2 / 描边 1px / 阴影 6px，靠左对齐
- *   - 副音轨 11px
+ *   - 副音轨 17px（v1.5.6 由 11px 调大，仍小于主音轨 24px）、与主音轨统一靠左对齐
  *   - 短句靠左静止；超长句单行无缝滚动（约 70px/s）；切换立即重置
  *   - 暂停时滚动动画停止
  *   - 主副音轨 / 识别中 / 无歌词 状态
@@ -231,7 +231,7 @@ async function main() {
 
   /* ---------- 4. 主副音轨 ---------- */
   console.log('\n[主副音轨]');
-  await scenario('主音轨 24px、副音轨 11px、主轨高亮', async () => {
+  await scenario('主音轨 24px、副音轨 17px（v1.5.6）、主轨高亮', async () => {
     feed('state', PLAYING);
     feed('lyrics', {
       mode: 'manual',
@@ -257,12 +257,13 @@ async function main() {
       };
     })()`);
     assert(r.mainFont === '24px', `主音轨应 24px，实际 ${r.mainFont}`);
-    assert(r.subFont === '11px', `副音轨应 11px，实际 ${r.subFont}`);
+    assert(r.subFont === '17px', `副音轨应 17px（v1.5.6 调大），实际 ${r.subFont}`);
+    assert(parseFloat(r.subFont) < parseFloat(r.mainFont), `副音轨字号应小于主音轨，实际 ${r.subFont} vs ${r.mainFont}`);
     assert(r.mainActive === true, '主音轨应高亮 active');
     assert(r.subCount >= 1, '应渲染副音轨');
   });
 
-  await scenario('仅副音轨时段：副音轨用主音轨高亮样式（24px / 1px）', async () => {
+  await scenario('仅副音轨时段：保持副音轨自身 17px / 400 / 0.5px，仅文字高亮（v1.5.6 不再升主大字）', async () => {
     feed('lyrics', {
       mode: 'manual',
       units: [
@@ -279,11 +280,14 @@ async function main() {
       const el = document.querySelector('.lyric-row.sub.as-main');
       if (!el) return { found: false };
       const cs = getComputedStyle(el);
-      return { found: true, font: cs.fontSize, stroke: cs.webkitTextStrokeWidth };
+      return { found: true, font: cs.fontSize, stroke: cs.webkitTextStrokeWidth, weight: cs.fontWeight, color: cs.color, justify: cs.justifyContent };
     })()`);
-    assert(r.found === true, '仅副音轨时应带 as-main 样式');
-    assert(r.font === '24px', `as-main 字号应 24px，实际 ${r.font}`);
-    assert(r.stroke === '1px', `as-main 描边应 1px，实际 ${r.stroke}`);
+    assert(r.found === true, '仅副音轨时应带 as-main 标记');
+    assert(r.font === '17px', `仅副音轨应保持副音轨自身 17px（不得放大为 24px），实际 ${r.font}`);
+    assert(r.weight === '400', `as-main 不得改字重，应保持副音轨 400，实际 ${r.weight}`);
+    assert(r.stroke === '0.5px', `as-main 不得改描边，应保持副音轨 0.5px，实际 ${r.stroke}`);
+    assert(r.color === 'rgb(255, 255, 255)', `as-main 文字应高亮为纯白，实际 ${r.color}`);
+    assert(r.justify === 'flex-start', `副音轨应与主音轨统一靠左，实际 ${r.justify}`);
   });
 
   /* ---------- 5. 识别中 ---------- */

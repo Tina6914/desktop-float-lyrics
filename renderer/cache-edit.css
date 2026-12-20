@@ -198,6 +198,35 @@ body {
   color: #ff8a8a;
 }
 
+/* v1.5：一键切换主 / 副音轨 */
+.edit-swap {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.62);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.edit-swap:hover {
+  background: rgba(95, 227, 192, 0.22);
+  border-color: rgba(95, 227, 192, 0.55);
+  color: #cdeee4;
+}
+
+.swap-hint {
+  padding: 2px 14px 0;
+  min-height: 16px;
+  color: rgba(95, 227, 192, 0.85);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
 .errors {
   white-space: pre-wrap;
   color: #ff8a8a;

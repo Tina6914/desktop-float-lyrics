@@ -435,14 +435,54 @@ function trackState(track, posMs) {
 }
 
 /**
- * 多音轨句组：只渲染当前组，组内主/副音轨各自按起止时间显隐
+ * 多音轨句组渲染（v1.5.2 修正）：收集**全部**句组的主/副音轨行，每行按自身 startMs~endMs 显隐。
+ * v1.5.5 补充：参与渲染的行先按「同一 startMs 内主音轨在前、副音轨在后」定序（跨句组的原有先后顺序不变），
+ * 主音轨时间到期后不再以淡化行保留——副音轨单独展示时自动取主音轨高亮样式。
+ * 原实现先用 findGroupIndex 挑出唯一"当前组"再渲染，导致 startMs 相同的多个句组互相顶掉、
+ * 其中一行（尤其是先出现的主音轨）完全不显示。此处不再依据起始时间做任何去重或隐藏；
+ * 高亮判定、主/副样式分支与淡化行逻辑均保持原样。
  */
+function collectGroupTracks(units) {
+  const tracks = [];
+  for (const unit of units) {
+    if (!unit) continue;
+    if (unit.mainTrack) tracks.push(Object.assign({ role: 'main' }, unit.mainTrack));
+    for (const sub of unit.subTracks || []) tracks.push(Object.assign({ role: 'sub' }, sub));
+  }
+  return tracks;
+}
+
+/**
+ * v1.5.5：为参与渲染的行定序——同一 startMs 的行按「主音轨在前、副音轨在后」输出，
+ * 使主副同时有效时主行一定排在上方；不同 startMs 的块保持缓存里的原有先后顺序。
+ * 仅调整数组顺序，不做任何去重、隐藏，也不涉及布局或尺寸计算。
+ */
+function orderTracksByStartRole(tracks) {
+  const buckets = new Map();
+  for (const track of tracks) {
+    const key = Number(track.startMs) || 0;
+    if (!buckets.has(key)) buckets.set(key, { mains: [], subs: [] });
+    const bucket = buckets.get(key);
+    if (track.role === 'main') bucket.mains.push(track);
+    else bucket.subs.push(track);
+  }
+  const ordered = [];
+  const emitted = new Set();
+  for (const track of tracks) {
+    const key = Number(track.startMs) || 0;
+    if (emitted.has(key)) continue;
+    emitted.add(key);
+    const bucket = buckets.get(key);
+    ordered.push(...bucket.mains, ...bucket.subs);
+  }
+  return ordered;
+}
+
 function renderGroup(units, posMs) {
   const idx = findGroupIndex(units, posMs);
-  const unit = units[idx];
-  const tracks = [];
-  if (unit.mainTrack) tracks.push(Object.assign({ role: 'main' }, unit.mainTrack));
-  for (const sub of unit.subTracks || []) tracks.push(Object.assign({ role: 'sub' }, sub));
+  const tracks = orderTracksByStartRole(collectGroupTracks(units));
+  // 全部行里最早的起始时间，仅用于"一行都还没开始"时的淡化行兜底（不再参与任何隐藏判定）
+  const earliestStart = tracks.reduce((m, t) => Math.min(m, Number(t.startMs) || 0), Number.POSITIVE_INFINITY);
 
   const states = tracks.map((t) => trackState(t, posMs));
   const activeIndexes = states.map((s, i) => (s === 'active' ? i : -1)).filter((i) => i >= 0);
@@ -451,7 +491,8 @@ function renderGroup(units, posMs) {
     const mainIndex = activeIndexes.find((i) => tracks[i].role === 'main');
     highlightIndex = mainIndex !== undefined ? mainIndex : activeIndexes[activeIndexes.length - 1];
   }
-  // 阶段 4-2：本次高亮落在副音轨上（即当前时间范围无主音轨 active）时，该副音轨改用主音轨高亮样式展示
+  // 阶段 4-2（v1.5.6）：本次高亮落在副音轨上（当前时间范围无主音轨 active）时追加 as-main 标记；
+  // 该标记仅表示「该副音轨是当前高亮行」，样式上只提高文字颜色，不改字号、行高与对齐（见 style.css）
   const highlightAsMain = highlightIndex >= 0 && tracks[highlightIndex] && tracks[highlightIndex].role === 'sub';
 
   const allRows = tracks.map((track, i) => ({ track, state: states[i], highlighted: i === highlightIndex }));
@@ -462,11 +503,13 @@ function renderGroup(units, posMs) {
     (row) => row.track.role === 'main' && row.track.endExplicit === true && row.state === 'past'
   );
 
+  // 任务2（v1.5.5 调整）：有有效行时只渲染有效行——主音轨时间到期即移除，不再以淡化行保留；
+  // 此时剩余副音轨单独展示（v1.5.6）：仍按副音轨自身字号与排版渲染，仅文字颜色改为高亮，不再升为主音轨大字
   let rows;
   if (activeRows.length) {
-    rows = explicitPastMain ? [explicitPastMain, ...activeRows] : activeRows;
-  } else if (posMs < unit.startMs) {
-    // 组内全部未开始时保留一条淡化行，避免悬浮窗空白
+    rows = activeRows;
+  } else if (posMs < earliestStart) {
+    // 全部行都未开始时保留一条淡化行，避免悬浮窗空白
     rows = [{ track: tracks[0], state: 'future', highlighted: false }];
   } else {
     // 组内全部已过时保留一条淡化行（显式结束主音轨优先，体现淡去）
@@ -481,15 +524,16 @@ function renderGroup(units, posMs) {
 
   els.lines.className = `lyric-lines${highlightIndex >= 0 ? ' active-group' : ''}`;
   els.lines.replaceChildren();
-  rows.forEach((row) => {
+  const nodes = rows.map((row) => {
     const classes = ['lyric-row', row.track.role, row.state];
     if (row.highlighted) {
       classes.push('active');
-      // 阶段 4-2：副音轨被判为主音轨样式展示时追加 as-main（副音轨判定不变，仅渲染样式分支变化）
+      // 阶段 4-2：副音轨为当前高亮行时追加 as-main（副音轨判定不变；v1.5.6 起该标记只代表高亮，不代表放大）
       if (row.track.role === 'sub' && highlightAsMain) classes.push('as-main');
     }
-    els.lines.appendChild(createLyricRow(classes.join(' '), row.track.text));
+    return createLyricRow(classes.join(' '), row.track.text);
   });
+  for (const node of nodes) els.lines.appendChild(node);
   applyLyricScroll();
 }
 

@@ -147,3 +147,101 @@ body {
   color: rgba(120, 214, 158, 0.95);
   text-align: right;
 }
+
+/* v1.5：自动更新检查开关与更新源地址 */
+.group {
+  margin-top: 10px;
+  padding: 10px 12px;
+}
+
+.desc {
+  margin-top: 7px;
+}
+
+.switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 46px;
+  height: 24px;
+  padding: 0;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.12);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.72);
+  transition: left 0.15s ease, background 0.15s ease;
+}
+
+.switch.on {
+  background: rgba(95, 227, 192, 0.85);
+  border-color: rgba(95, 227, 192, 0.9);
+}
+
+.switch.on .switch-knob {
+  left: 24px;
+  background: #0b1612;
+}
+
+.row-url {
+  margin-top: 10px;
+  align-items: flex-start;
+}
+
+.input-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.row-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(12, 16, 24, 0.92);
+  color: #e8edf5;
+  font-size: 12px;
+  font-family: inherit;
+  outline: none;
+}
+
+.row-input:focus {
+  border-color: rgba(94, 157, 255, 0.75);
+}
+
+.row-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.mini-btn {
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(95, 227, 192, 0.75);
+  background: rgba(95, 227, 192, 0.16);
+  color: #cdeee4;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mini-btn:hover {
+  background: rgba(95, 227, 192, 0.28);
+}
+
+.mini-btn.ghost {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.7);
+}

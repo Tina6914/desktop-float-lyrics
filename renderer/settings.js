@@ -70,9 +70,96 @@
     }, 2500);
   });
 
+  /* ---------------- v1.5：自动更新检查开关与更新源地址 ---------------- */
+  const toggle = document.getElementById('updateCheckToggle');
+  const checkDesc = document.getElementById('updateCheckDesc');
+  const sourceInput = document.getElementById('updateSourceInput');
+  const saveSourceBtn = document.getElementById('saveSourceBtn');
+  const clearSourceBtn = document.getElementById('clearSourceBtn');
+  const sourceDesc = document.getElementById('updateSourceDesc');
+
+  const CHECK_ON = '开启后，程序启动时会读取下方更新源地址里的 version.json，与当前版本对比，发现新版本才弹窗提醒。';
+  const CHECK_OFF = '已关闭：启动时不再检查更新。需要时仍可在托盘菜单「检查更新」手动进行。';
+
+  let checkEnabled = true;
+  let updateTimer = null;
+
+  function renderCheck(value) {
+    checkEnabled = value !== false;
+    toggle.classList.toggle('on', checkEnabled);
+    toggle.setAttribute('aria-checked', checkEnabled ? 'true' : 'false');
+    checkDesc.textContent = checkEnabled ? CHECK_ON : CHECK_OFF;
+  }
+
+  function renderUrl(value) {
+    const url = String(value || '');
+    if (document.activeElement !== sourceInput) sourceInput.value = url;
+    sourceDesc.textContent = url ? '当前地址：' + url : '未配置更新源地址，自动检查将静默跳过，不影响其他功能。';
+  }
+
+  async function loadUpdateConfig() {
+    if (!api || typeof api.getUpdateConfig !== 'function') {
+      renderCheck(true);
+      renderUrl('');
+      return;
+    }
+    try {
+      const res = await api.getUpdateConfig();
+      renderCheck(!(res && res.enabled === false));
+      renderUrl(res && res.url);
+    } catch (err) {
+      renderCheck(true);
+      renderUrl('');
+    }
+  }
+
+  async function saveUpdateConfig(payload, feedback) {
+    if (!api || typeof api.setUpdateConfig !== 'function') {
+      saveState.textContent = '保存失败：设置未就绪';
+      return;
+    }
+    let res;
+    try {
+      res = await api.setUpdateConfig(payload);
+    } catch (err) {
+      saveState.textContent = '保存失败，已恢复原设置';
+      await loadUpdateConfig();
+      return;
+    }
+    if (!res || !res.ok) {
+      saveState.textContent = '保存失败，已恢复原设置';
+      await loadUpdateConfig();
+      return;
+    }
+    renderCheck(res.enabled);
+    renderUrl(res.url);
+    saveState.textContent = feedback || '已保存，立即生效';
+    if (updateTimer) clearTimeout(updateTimer);
+    updateTimer = setTimeout(() => {
+      saveState.textContent = '';
+    }, 2500);
+  }
+
+  toggle.addEventListener('click', () => {
+    const next = !checkEnabled;
+    saveUpdateConfig({ enabled: next }, '已保存，自动更新检查' + (next ? '开启' : '关闭'));
+  });
+
+  saveSourceBtn.addEventListener('click', () => saveUpdateConfig({ url: sourceInput.value }, '更新源地址已保存'));
+
+  clearSourceBtn.addEventListener('click', () => {
+    sourceInput.value = '';
+    saveUpdateConfig({ url: '' }, '已清除更新源地址');
+  });
+
+  sourceInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') saveUpdateConfig({ url: sourceInput.value }, '更新源地址已保存');
+  });
+
   closeBtn.addEventListener('click', () => {
     if (winApi && typeof winApi.close === 'function') winApi.close();
   });
 
   load();
+  loadUpdateConfig();
 })();

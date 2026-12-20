@@ -26,6 +26,7 @@ const els = {
   addHint: document.getElementById('addHint'),
   btnAddConfirm: document.getElementById('btnAddConfirm'),
   btnAddCancel: document.getElementById('btnAddCancel'),
+  swapHint: document.getElementById('swapHint'),
 };
 
 let rowSeq = 1;
@@ -139,7 +140,14 @@ function serializeRows(list) {
     if (r.role === 'main') g.main = r;
     else g.subs.push(r);
   }
-  const keys = Array.from(groups.keys()).sort((a, b) => a - b);
+  // 按组内最早的起始时间排序输出，保证被拆成独立组的行仍落在正确的时间位置（组号本身不再代表时间顺序）
+  const groupStartMs = (g) => {
+    const times = [];
+    if (g.main && Number.isFinite(g.main.startMs)) times.push(g.main.startMs);
+    for (const s of g.subs) if (Number.isFinite(s.startMs)) times.push(s.startMs);
+    return times.length ? Math.min.apply(null, times) : Number.MAX_SAFE_INTEGER;
+  };
+  const keys = Array.from(groups.keys()).sort((a, b) => groupStartMs(groups.get(a)) - groupStartMs(groups.get(b)) || a - b);
   const blocks = [];
   for (const k of keys) {
     const g = groups.get(k);
@@ -258,6 +266,14 @@ function renderList() {
     });
     div.appendChild(input);
 
+    const swap = document.createElement('button');
+    swap.className = 'edit-swap';
+    swap.type = 'button';
+    swap.title = row.role === 'main' ? '切换为副音轨' : '切换为主音轨';
+    swap.textContent = '⇄';
+    swap.addEventListener('click', () => toggleRowRole(row.id));
+    div.appendChild(swap);
+
     const del = document.createElement('button');
     del.className = 'edit-del';
     del.type = 'button';
@@ -271,6 +287,57 @@ function renderList() {
 
     els.list.appendChild(div);
   });
+}
+
+/* ---------------- v1.5：一键切换主 / 副音轨 ---------------- */
+
+function showSwapHint(message) {
+  if (!els.swapHint) return;
+  els.swapHint.textContent = message || '';
+}
+
+// 副音轨必须同时有起止时间：切换后缺结束时间时按同组下一条起始时间兜底，其次 +4 秒
+function ensureSubEndTime(row) {
+  const hasEnd = Number.isFinite(Number(row.endText == null ? '' : row.endText.trim() ? row.endMs : '')) && String(row.endText || '').trim();
+  if (hasEnd && Number.isFinite(row.endMs) && row.endMs > row.startMs) return false;
+  const next = rows
+    .filter((r) => r.group === row.group && r.id !== row.id && Number.isFinite(r.startMs) && r.startMs > row.startMs)
+    .sort((a, b) => a.startMs - b.startMs)[0];
+  const fallback = next && Number.isFinite(next.startMs) && next.startMs > row.startMs ? next.startMs : row.startMs + 4000;
+  row.endMs = fallback;
+  row.endText = formatClockMs(fallback);
+  return true;
+}
+
+// 当前最大组号（用于把某行拆成独立组，不与其他行同组）
+function maxGroupOf(list) {
+  return list.reduce((max, r) => (Number.isFinite(r.group) && r.group > max ? r.group : max), -1);
+}
+
+/**
+ * 切换单行音轨标记（主 ↔ 副）——v1.5.1 修复：严格只改被点击的这一行。
+ * - 主 → 副：仅改本行标记并留在原组（该组可以没有主音轨，importer 实测支持），不触发全表 regroup；
+ * - 副 → 主：仅改本行标记，并把本行拆成独立分组，避免与同组原主音轨互相挤占而牵连其他行；
+ * - 其他行的 role / 起止时间 / 文本一律不读写。
+ * 真正写缓存仍由底部【确认】走既有序列化 + importer 解析 + 备份原子替换链路。
+ */
+function toggleRowRole(id) {
+  const target = rows.find((r) => r.id === id);
+  if (!target) return;
+  let filled = false;
+  if (target.role === 'main') {
+    target.role = 'sub';
+    filled = ensureSubEndTime(target);
+  } else {
+    target.role = 'main';
+    target.group = maxGroupOf(rows) + 1;
+  }
+  renderList();
+  showErrors([]);
+  const label = target.role === 'main' ? '主音轨' : '副音轨';
+  let hint = `仅该行已标记为${label}，其他歌词行不受影响；点击底部「确认」后写入歌词缓存，播放显示随之变化。`;
+  if (filled) hint += '副音轨需要结束时间，已为本行补全，可在时间框内调整。';
+  showSwapHint(hint);
 }
 
 /* ---------------- 新增弹窗 ---------------- */
@@ -464,7 +531,8 @@ function confirmAll() {
     showErrors(messages);
     return;
   }
-  const text = serializeRows(regroup(rows));
+  // v1.5.1：此处不再 regroup，否则会把切换拆出的独立组重新按时间合并，导致相邻行被牵连换组
+  const text = serializeRows(rows);
   if (!text.trim()) {
     showErrors(['没有可提交的歌词行']);
     return;
@@ -483,6 +551,7 @@ function loadData(data) {
   rowSeq = 1;
   rows = unitsToRows(data.units || []);
   showErrors([]);
+  showSwapHint('');
   renderList();
 }
 

@@ -30,6 +30,28 @@
       <p class="desc" id="closeActionDesc"></p>
     </section>
 
+    <!-- v1.5：自动更新检测 -->
+    <section class="group">
+      <div class="row">
+        <span class="row-label" id="updateCheckLabel">自动更新检查</span>
+        <button class="switch on" id="updateCheckToggle" type="button" role="switch" aria-checked="true" aria-labelledby="updateCheckLabel">
+          <span class="switch-knob"></span>
+        </button>
+      </div>
+      <p class="desc" id="updateCheckDesc"></p>
+      <div class="row row-url">
+        <label class="row-label" for="updateSourceInput">更新源地址</label>
+        <div class="input-wrap">
+          <input class="row-input" id="updateSourceInput" type="text" spellcheck="false" placeholder="https://example.com/version.json" />
+        </div>
+      </div>
+      <div class="row-actions">
+        <button class="mini-btn" id="saveSourceBtn" type="button">保存地址</button>
+        <button class="mini-btn ghost" id="clearSourceBtn" type="button">清除</button>
+      </div>
+      <p class="desc" id="updateSourceDesc"></p>
+    </section>
+
     <footer class="foot">
       <span class="hint" id="closeActionHint"></span>
       <span class="save-state" id="saveState"></span>

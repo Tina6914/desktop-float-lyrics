@@ -159,11 +159,14 @@ body {
   color: #ffffff;
 }
 
-/* 副音轨：和声/垫唱，字号更小、颜色更淡，视觉上为副 */
+/* 副音轨：和声/垫唱，字号小于主音轨、颜色更淡。
+   v1.5.6：① 与主音轨统一靠左对齐（主音轨为 flex-start，副音轨此前继承 .lyric-row 的 center 造成不齐）；
+   ② 字号由 11px 调大为 17px，视觉上仍明显小于主音轨的 24px */
 .lyric-row.sub {
-  font-size: 11px;
+  font-size: 17px;
   font-weight: 400;
   line-height: 1.25;
+  justify-content: flex-start;
   color: rgba(255, 255, 255, 0.38);
   -webkit-text-stroke: 0.5px rgba(0, 0, 0, 0.75);
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
@@ -173,15 +176,11 @@ body {
   color: rgba(255, 255, 255, 0.78);
 }
 
-/* 阶段 4-2：同一时间范围只有副音轨（无主音轨）时，该副音轨采用主音轨高亮样式展示 */
+/* 阶段 4-2（v1.5.6 修正）：同一时间范围只有副音轨（无主音轨）、或主音轨到期后副音轨单独展示时，
+   副音轨保持自身字号、行高与对齐方式，仅文字颜色改为高亮；
+   不再升级为主音轨大字样式，避免字号、行高与描边变化造成的位置和大小跳动 */
 .lyric-row.sub.active.as-main {
-  font-size: 24px;
-  font-weight: 700;
-  line-height: 1.2;
-  justify-content: flex-start;
   color: #ffffff;
-  -webkit-text-stroke: 1px rgba(0, 0, 0, 0.85);
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95), 0 0 6px rgba(0, 0, 0, 0.6);
 }
 
 /* v1.1：超长歌词单行滚动（双份文本 + 间隔，无缝循环；短句不触发） */

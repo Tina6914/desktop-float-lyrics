@@ -106,13 +106,18 @@ const trayExitBlock = (mainSrc.match(/label: '退出程序'[\s\S]*?\n    \}/) ||
 t('D 托盘退出仍是完整退出（isQuitting + app.quit）', /isQuitting = true/.test(trayExitBlock) && /app\.quit\(\)/.test(trayExitBlock), trayExitBlock.trim().slice(0, 60));
 t('D 托盘新增设置入口且不删除既有条目', /label: '设置…', click: \(\) => openSettingsWindow\(\)/.test(mainSrc));
 t('D settings 默认值为 tray', /closeWindowAction: 'tray'/.test(settingsSrc) && /CLOSE_ACTIONS = \['tray', 'exitApp'\]/.test(settingsSrc));
-t('D settings get/set 双向兜底', /normalizeCloseWindowAction\(this\.data\[key\]\)/.test(settingsSrc) && /key === 'closeWindowAction' \? normalizeCloseWindowAction\(value\)/.test(settingsSrc));
+t(
+  'D settings get/set 双向兜底',
+  /normalizeCloseWindowAction\(this\.data\[key\]\)/.test(settingsSrc) &&
+    /key === 'closeWindowAction'\) next = normalizeCloseWindowAction\(value\)/.test(settingsSrc),
+  settingsSrc.slice(settingsSrc.indexOf('  set(key, value)'), settingsSrc.indexOf('  set(key, value)') + 200)
+);
 t('D 设置窗口三件套在打包 files 覆盖内', (pkg.build.files || []).includes('renderer/**/*') && ['settings.html', 'settings.css', 'settings.js'].every((f) => fs.existsSync(path.join(ROOT, 'renderer', f))));
 const { DEFAULTS } = require('../js/settings');
 t(
   'D 既有设置字段全部保留，仅新增一个字段',
   ['autoPipeline', 'whisperModel', 'libraryPath', 'separateVocals', 'lyricsSimilarityThreshold', 'announceUnknownLibrary', 'closeWindowAction'].every((k) => Object.prototype.hasOwnProperty.call(DEFAULTS, k)) &&
-    Object.keys(DEFAULTS).length === 7,
+    Object.keys(DEFAULTS).length === 9,
   Object.keys(DEFAULTS).join(',')
 );
 
@@ -133,10 +138,19 @@ app.whenReady().then(async () => {
   flush();
 
   /* ---------------- A. 设置窗口与真实 IPC ---------------- */
+  // 窗口参数必须与生产一致（main.js:736-746 为 frame:false 无边框），
+  // 否则内容区被系统边框吃掉 63px，视口/裁切类断言会得到假红。
   const win = new BrowserWindow({
     width: 460,
-    height: 268,
+    height: 424,
     show: false,
+    frame: false,
+    transparent: false,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    fullscreenable: false,
+    backgroundColor: '#10141c',
     webPreferences: {
       preload: path.join(ROOT, 'preload.js'),
       contextIsolation: true,

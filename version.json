@@ -1,11 +1,11 @@
 {
-  "version": "1.4.0",
-  "changelog": "v1.4\n1. 新增独立设置窗口：托盘菜单加入「设置…」入口，原有【显示/隐藏窗口】【退出程序】保持不变；\n2. 新增「关闭窗口行为」设置：可选「最小化到托盘」（默认）或「完全退出程序」，结果写入 settings.json，切换后实时生效、无需重启；\n3. 选「完全退出程序」时，点击悬浮窗关闭按钮会关闭全部窗口、移除托盘图标并结束后台媒体监听进程；选「最小化到托盘」时保持原行为，仅隐藏窗口、后台继续监听；\n4. 悬浮窗右上角关闭按钮的悬停提示随该设置动态变化（隐藏到托盘 / 退出程序）；\n5. 旧版本配置没有该字段、字段值非法或配置损坏时，一律按「最小化到托盘」处理，不影响现有歌词缓存与曲库配置；\n6. 进度同步分状态双阈值、歌词编辑与粘贴、缓存备份、媒体监听与导入流程均沿用上一版，未作改动。",
-  "setupPath": "桌面悬浮歌词-1.4.0-setup.exe",
-  "fileSize": 78411749,
-  "sha256": "2fffa022b6ee00a35aff41b71b6c157f0a63cbc0c419fa99cb989900041c223f",
+  "version": "1.5.6",
+  "changelog": "\n### 🛠 修正（副音轨样式规则，本版只改 `renderer/style.css` 两条规则）\n\n- **主副统一靠左对齐**：`.lyric-row.main` 本就写了 `justify-content: flex-start`，而 `.lyric-row.sub` 未写、继承了 `.lyric-row` 的 `justify-content: center`，这就是共存时副行不跟主行对齐的原因。本版给副音轨规则补上 `justify-content: flex-start`，实测两行文本左边缘 x 坐标一致（容差 0.6px 内）。\n- **副音轨字号由 11px 调大为 17px**：仍严格小于主音轨的 24px，主音轨 24px / 700 保持不变。共存时主在上为大字高亮、副在下为 17px 淡色小字，行间距仍由样式内的 `gap: 3px` 决定。\n- **副音轨不再升级为主音轨大字**：`.lyric-row.sub.active.as-main` 原本整块复制了主音轨样式（24px / 700 / line-height 1.2 / 描边 1px / 投影），导致「主音轨播放结束后副行被放大重排」和「仅有副音轨时按主音轨样式显示」两处观感问题。本版把该规则收窄为**只改文字颜色**（`color: #ffffff`），字号、字重、行高、描边、投影、对齐全部沿用副音轨自身取值。`as-main` 类名与渲染层判定原样保留，`renderer/renderer.js` 本版只改注释、无任何逻辑改动。\n- **样式结果**：主副同时有效 → 主 24px 高亮在上、副 17px 淡色靠左在下；主到期消失、副仍在区间 → 副行字号 17px 与矩形高度逐像素不变、仅文字变纯白；仅副音轨有效 → 17px / 400 / 纯白靠左；仅主音轨有效 → 24px / 700 / 纯白，与既有基线一致。\n- **布局延续零干预**：仍是 flex 流式布局 + `gap: 3px`，未引入绝对定位、负 margin、`transform` 偏移或任何 JS 动态间距；渲染层关键字 `applyMultiRowGap` / `ROW_GAP_` / `marginTop` / `offsetHeight` / `clientHeight` / `.style.position` / `.style.transform` 计数依旧全为 0。\n\n### ✅ 保留（零改动）\n\n主副排序规则 `orderTracksByStartRole`、时间判定 `trackState` / `collectGroupTracks` / `earliestStart` / `LEAD_IN_MS = 0`、编辑面板行内 `⇄` 单行切换、缓存读写（备份 → 临时文件 → 校验 → 原子替换）、自动更新、托盘、关闭窗口行为、超长句无缝滚动全部未动，实测副音轨单独高亮时行高仍为 21.25px、主音轨单行位置仍为 `top = 89.9 / bottom = 118.7`。\n\n### 🧪 自测\n\n`verify-role-15.js` 新增 C8 段 28 项并同步 C6/C7 的旧口径断言，本次目录 `dfl-role15-emWLMx` **145 通过 / 0 失败**；`verify-layout.js` 两条断言原样描述的是本版已废除的旧规则（副音轨 11px、仅副时用主音轨 24px 样式），已按 v1.5.6 口径改写并复跑 **13 通过 / 0 失败**；其余回归与基线一致：`verify-update-15` 84/1、`verify-close-14` 39/0、`verify-cache-flow` 36/0/1、`verify-ui-113` 10/0、`verify-update` 28/0、更新窗 `bad` 22/0 与 `trunc` 22/0。\n\n### 📌 备注\n\n- `verify-update-15` 的 1 项失败与 v1.5.3 / v1.5.4 / v1.5.5 为同一项（「C 大小不符时半截文件已删除」），根因仍是更新器固定 `tempRoot` 累积历史 `dfl-*` 残留且用例缺少运行基线；`js/updater.js` 本版零改动（mtime 仍 11:47）。\n- `verify-update-ui-15 trunc` 在与打包并发时出现过一次 21/1，失败项为「F 临时目录无残留半截安装包」，取证显示计入的正是并发构建产生的 `dfl-b21-a` 目录与 `dfl-21-build.txt` 日志——属测试环境串扰，单跑复验为 **22 通过 / 0 失败**。",
+  "setupPath": "桌面悬浮歌词-1.5.6-setup.exe",
+  "fileSize": 78422373,
+  "sha256": "0e983bb452410677c33cffd576a34d45bd268fb02a5660847a5da42acde8a7b8",
   "notifyOnMismatch": true,
-  "portablePath": "桌面悬浮歌词-1.4.0-portable.exe",
-  "portableSize": 78195380,
-  "portableSha256": "29d2ca28d0176ce8af67d591111dcca821f6d5451c842734c88684de65aaebba"
+  "portablePath": "桌面悬浮歌词-1.5.6-portable.exe",
+  "portableSize": 78204699,
+  "portableSha256": "04a9e82411676f48fd8065b569f85f3f20572cb1629766e28b2cb5014c0fd70f"
 }
