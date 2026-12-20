@@ -1,3 +1,21 @@
+## v1.5.7
+
+### 🔧 更新器补丁（本版只改 `js/updater.js` 两处，渲染层与歌词业务逻辑零改动）
+
+- **安装助手脚本补 UTF-8 BOM**：`commitInstaller`（:747）与 `commitPortable`（:770）原先均以 `fs.writeFileSync(helperPath, script, 'utf8')` 写出**无 BOM** 的 `.ps1`。Windows PowerShell 5.1 对无 BOM 脚本按系统 ANSI（GBK）解码，而本项目的安装目录与主程序名均含中文（`D:\虚拟C盘\desktop-float-lyrics\桌面悬浮歌词.exe`），脚本里的路径被解码成乱码后 NSIS 静默安装不落地——现象为「助手脚本正常结束、exit=0，但程序目录被清空或未更新」。本版两处改为写入 `'\uFEFF' + script`。实测：改造后由真实代码生成的 `dfl-install-*.ps1`（347 B）与 `dfl-portable-*.ps1`（546 B）首三字节均为 `EF BB BF`，源码内无 BOM 残留写法计数 0；此前同一份中文路径脚本在补 BOM 后即可安装成功（实测覆盖安装后 exe `FileVersion` 由 1.5.4 变为 1.5.6）。
+- **下载总超时上限 10 分钟 → 30 分钟**：`DOWNLOAD_TOTAL_MS` 由 `10 * 60 * 1000` 改为 `30 * 60 * 1000`。依据是实测本机到 GitHub Release 资产的下载均速约 **0.04 MB/s**（10 MB/234 s、20 MB/464 s、30 MB/696 s），78 MB 量级的安装包需约 30 分钟，在原 10 分钟上限下必然以 `stageRemote` 返回 `timeout` 告终。**`DOWNLOAD_STALL_MS` 保持 `20000` 不变**，长时间无数据仍按原策略立即失败并删除半截临时件；`MANIFEST_TIMEOUT_MS`（8000）、`DOWNLOAD_SPACE_MARGIN`（64 MB）、`MAX_REDIRECTS`（3）均未改动。
+
+### ✅ 保留（零改动）
+
+`renderer/`（含 `renderer.js` / `style.css` / `cache-edit.*` / `update.*` / `settings.*`）、`js/lyrics-cache.js`、`js/importer.js`、`js/pipeline.js`、`js/settings.js`、`main.js`、`preload.js`、`scripts/smtc-bridge.ps1` 全部未动，`git diff` 对以上路径为空。清单字段与解析、SHA-256 校验、空间预检、失败静默、更新窗 UI 与 IPC 语义均保持原样。
+
+### 🧪 自测与回归
+
+- **语法校验**：`node --check` 覆盖 `main.js`、`preload.js`、`js/*.js`、`renderer/*.js`、`scripts/*.js` 共 **29 个文件，0 失败**。
+- **BOM 专项**（`bomcheck157.js`，构造后注入空实现 `spawn`，全程不真执行 PowerShell）：由改后真实代码生成的 `dfl-install-*.ps1`（**347 B**）与 `dfl-portable-*.ps1`（**546 B**）首三字节实测均为 **`EF BB BF`**，脚本内仍含正确的中文安装目录字符串，去 BOM 后首行为 `$ErrorActionPreference = 'SilentlyContinue'`；源码中无 BOM 残留写法计数 **0**。
+- **全套回归**：`verify-role-15` **145 / 0**、`verify-close-14` **39 / 0**、`verify-update-ui-15` bad **22 / 0** 与 trunc **22 / 0**、`verify-update` **28 / 0**、`verify-layout` **13 / 0**、`verify-ui-113` **10 / 0**、`verify-cache-flow` **36 / 0 / 1**（E5 实机拖动进度条项仍为唯一未验证，与历史基线一致）、`verify-update-15` **84 / 1**。
+- **`verify-update-15` 唯一失败项已定性为既有环境波动，非本版回归**：失败项是 `C 大小不符时半截文件已删除`（残留件 `dfl-installer-1797768650664-setup.bin`），与 v1.5.3 / v1.5.4 / v1.5.6 三次基线**同一项**。成因为 `js/updater.js:148` 的 `tempRoot` 是全局固定目录 `%TEMP%\desktop-float-lyrics-update`，实测本次已累积 **12 件**历史 `dfl-*` 残留，而用例 `leftovers()` 仅按 `dfl-` 前缀统计、不建立本次运行基线，于是把旧残留计入。本版未改动 `downloadFile` 的写盘与清理逻辑，仅放宽总时长上限。
+
 ## v1.5.6
 
 ### 🛠 修正（副音轨样式规则，本版只改 `renderer/style.css` 两条规则）

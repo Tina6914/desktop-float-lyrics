@@ -85,7 +85,10 @@ const REQUIRED_FIELDS = ['version', 'changelog', 'setupPath', 'fileSize', 'sha25
 const MANIFEST_TIMEOUT_MS = 8000;
 const MANIFEST_MAX_BYTES = 1024 * 1024;
 const DOWNLOAD_STALL_MS = 20000;
-const DOWNLOAD_TOTAL_MS = 10 * 60 * 1000;
+// v1.5.7：总超时 10 分钟 → 30 分钟。实测本机到 GitHub 资产均速约 0.04 MB/s，
+// 78 MB 量级的安装包在 10 分钟内必然 stall-free 但总时长耗尽（stageRemote 返回 timeout）。
+// 停滞超时保持 20 秒不变：无数据仍按原策略立即失败并清理半截文件。
+const DOWNLOAD_TOTAL_MS = 30 * 60 * 1000;
 const DOWNLOAD_SPACE_MARGIN = 64 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 
@@ -739,7 +742,9 @@ class Updater {
       `Start-Process -FilePath ${psQuote(targetExe)}`,
       '',
     ].join('\r\n');
-    fs.writeFileSync(helperPath, script, 'utf8');
+    // v1.5.7：补 UTF-8 BOM。Windows PowerShell 5.1 对无 BOM 的 .ps1 按系统 ANSI（GBK）解码，
+    // 安装目录或 exe 文件名含中文时路径会被解码成乱码，导致 NSIS 静默安装不落地（实测缺陷）。
+    fs.writeFileSync(helperPath, '\uFEFF' + script, 'utf8');
     this.spawnHelper(helperPath);
     return { ok: true, helperPath };
   }
@@ -760,7 +765,9 @@ class Updater {
       `Remove-Item -LiteralPath ${psQuote(tempPath)} -Force -ErrorAction SilentlyContinue`,
       '',
     ].join('\r\n');
-    fs.writeFileSync(helperPath, script, 'utf8');
+    // v1.5.7：补 UTF-8 BOM。Windows PowerShell 5.1 对无 BOM 的 .ps1 按系统 ANSI（GBK）解码，
+    // 安装目录或 exe 文件名含中文时路径会被解码成乱码，导致 NSIS 静默安装不落地（实测缺陷）。
+    fs.writeFileSync(helperPath, '\uFEFF' + script, 'utf8');
     this.spawnHelper(helperPath);
     return { ok: true, helperPath };
   }
