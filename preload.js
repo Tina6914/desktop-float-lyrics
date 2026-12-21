@@ -192,6 +192,10 @@ contextBridge.exposeInMainWorld('lyricsAPI', {
     openSettings() {
       return ipcRenderer.invoke('update:open-settings');
     },
+    // v1.5.8 修订：检查 / 下载失败时打开官方发布页，手动下载安装包兜底
+    openReleases() {
+      return ipcRenderer.invoke('update:open-releases');
+    },
     // v1.5.8 纠偏（r92）：chooseSource（选本地更新源目录）已随该能力移除
     // 下载与安装准备阶段的状态推送（进度 / 校验结果 / 失败原因）
     onStatus(callback) {

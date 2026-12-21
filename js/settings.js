@@ -15,6 +15,14 @@ const path = require('node:path');
 const DEFAULT_UPDATE_SOURCE_URL =
   'https://github.com/Tina6914/desktop-float-lyrics/releases/latest/download/version.json';
 
+/**
+ * v1.5.8 修订：官方发布页地址。检查或下载失败时给用户一条能自己走通的路
+ * （打开发布页手动下载安装包），不再让「连接更新源超时」变成死胡同。
+ * 与内置更新源同源，发新版不需要改两处。
+ */
+const DEFAULT_RELEASES_PAGE_URL =
+  'https://github.com/Tina6914/desktop-float-lyrics/releases/latest';
+
 const DEFAULTS = {
   autoPipeline: true,
   whisperModel: 'small',
@@ -166,6 +174,8 @@ module.exports = {
   CLOSE_ACTIONS,
   // v1.5.8：内置官方默认更新源与远程源识别
   DEFAULT_UPDATE_SOURCE_URL,
+  // v1.5.8 修订：官方发布页（检查/下载失败时的手动兜底入口）
+  DEFAULT_RELEASES_PAGE_URL,
   isRemoteSource,
   looksLikeLocalPath,
   normalizeCloseWindowAction,

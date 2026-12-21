@@ -12,9 +12,16 @@
 - **下载稳定性与重试**：新增 `downloadPackage()`，触发停滞（`DOWNLOAD_STALL_MS` 20 s 无数据流）或文件大小不匹配时自动重试，最多 3 次（首次 + 3 次 = 至多 4 次尝试，重试间隔 1.5 s）；**SHA-256 校验失败不自动重试**，直接保留临时件交用户决定。重试全部失败后终止本次更新但**不静默删除半截包**：临时件按时间戳命名保留，更新窗出现【重试】按钮原地续传；`pruneKeptPackages()` 只保留最近 **1 件**失败包（开始新下载时清除更早的保留件），避免 `%TEMP%` 无限堆积。用户手动关闭 App（托盘退出 / ✕ 退出 / `before-quit`）时由 `abortActiveDownload()` 终止进行中的下载并清掉当次残件。
 - **失败文案三类可区分**：`describeDownloadFailure()` 将原因写成「网络停滞中断（连接中断）」/「文件大小校验不匹配」/「哈希校验失败」，回执同时带 `reason`、`attempts`、`keptPath`，便于定位是网络、清单还是包本身的问题。
 
+### 🆕 更新链路连通性修订（同日晚间，用户实机截图反馈「连接更新源超时」后追加）
+
+- **清单请求超时 8 秒 → 25 秒，并对连接层失败自动重试**：`MANIFEST_TIMEOUT_MS` 由 `8000` 提到 `25000`；`readManifestRemote()` 新增 `fetchWithRetry()`，按 `MANIFEST_MAX_RETRIES = 2`（共至多 3 次尝试）、间隔 `MANIFEST_RETRY_DELAY_MS = 1200` 重试，**只重试连接层原因**（`remote-timeout` / `remote-dns` / `remote-refused` / `remote-aborted` / `remote-network`）；HTTP 状态码、JSON 解析失败、结构非法、体积超限一律不重试，不拖慢真实报错。此前清单请求一次失败就终止整个检查，而 GitHub 直连本身存在抖动，用户会看到毫无意义的「连接更新源超时」。
+- **网络请求改走 Electron `net`，跟随系统代理**：新增 `pickTransport()` / `isLoopbackHost()`。主进程原先用 Node 原生 `http`/`https`，**完全不读取系统代理**——开着 VPN / 代理软件（只设系统代理）的用户，清单与安装包一律取不到，检查更新必然失败。现在远程地址在 Electron 环境走 Chromium 网络栈（自动使用系统代理，且 `releases/latest` 的 302 由内核跟随），回环地址（`127.0.0.1` / `localhost` / `::1`，即开发者自测假源）**强制直连**以免被代理劫持，纯 Node 环境（跑单测）保持原有 `http`/`https` 通道。`fetchText()` 与 `downloadFile()` 两条链路都已接入，net 通道用定时器兜住清单超时与下载停滞，并沿用 `abortBox` 取消语义，停滞 20 秒 / 总 30 分钟 / 三重校验 / 保留件等判定逻辑一字未改。
+- **`net` 通道错误码归一化，不再把英文码甩给用户**：`classifyFetchError()` 新增 `net::ERR_*` 映射（`NAME_NOT_RESOLVED`→`remote-dns`、`TIMED_OUT`/`SOCKET_TIMEOUT`→`remote-timeout`、`CONNECTION_RESET`/`CONNECTION_REFUSED`/`NETWORK_CHANGED`/`NETWORK_IO_FAILED`→`remote-aborted`、`CERT_*`/`SSL_*`→`remote-tls`、`PROXY_*`→新增 `remote-proxy`，其余→`remote-network`）。net 抛出的错误没有 Node 式 `err.code`，不做这层映射时所有失败都会落到兜底文案并把 `net::ERR_NAME_NOT_RESOLVED` 原文显示给用户。
+- **检查 / 下载 / 安装失败态新增【打开发布页】出口**：`js/settings.js` 新增同源常量 `DEFAULT_RELEASES_PAGE_URL`（`…/releases/latest`），主进程新增 `update:open-releases` IPC 调 `shell.openExternal()`（打不开时回降级文案并附上地址），`preload.js` 暴露 `update.openReleases()`，更新窗底栏新增 `#openPageBtn`，在「检查更新失败 / 下载校验失败 / 安装启动失败」三处显示、「校验通过 / 重置」两处收回。此前失败时只有红字与「以后再说」，网络走不通的用户没有任何出路。
+
 ### 🔒 保留（v1.5.7 修复全部在位，业务代码零改动）
 
-`js/updater.js:95` `DOWNLOAD_STALL_MS = 20000`、`:99` `DOWNLOAD_TOTAL_MS = 30 * 60 * 1000` 原样保留（改名会破坏用户要求，常量名未动）；两处安装助手写盘仍为 `fs.writeFileSync(helperPath, '\uFEFF' + script, 'utf8')`，中文路径 `.ps1` 仍带 UTF-8 BOM；`MANIFEST_TIMEOUT_MS`、`DOWNLOAD_SPACE_MARGIN`、`MAX_REDIRECTS` 未改。`renderer/renderer.js`、`renderer/style.css`、`renderer/cache-edit.*`、`js/lyrics-cache.js`、`js/importer.js`、`js/pipeline.js`、`js/aligner.js`、`scripts/smtc-bridge.ps1` 的 `git diff --stat` **实测为空** → 歌词排版、主副音轨切换、缓存原子写、曲库导入与播放识别一行未动。
+`js/updater.js:95` `DOWNLOAD_STALL_MS = 20000`、`:99` `DOWNLOAD_TOTAL_MS = 30 * 60 * 1000` 原样保留（改名会破坏用户要求，常量名未动）；两处安装助手写盘仍为 `fs.writeFileSync(helperPath, '\uFEFF' + script, 'utf8')`，中文路径 `.ps1` 仍带 UTF-8 BOM；`DOWNLOAD_SPACE_MARGIN`、`MAX_REDIRECTS` 未改；`MANIFEST_TIMEOUT_MS` 已按上述修订由 8 秒提到 25 秒（旧值 8000 不再留存）。`renderer/renderer.js`、`renderer/style.css`、`renderer/cache-edit.*`、`js/lyrics-cache.js`、`js/importer.js`、`js/pipeline.js`、`js/aligner.js`、`scripts/smtc-bridge.ps1` 的 `git diff --stat` **实测为空** → 歌词排版、主副音轨切换、缓存原子写、曲库导入与播放识别一行未动。
 
 ### 🧪 自测与回归
 

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const readline = require('node:readline');
 
-const { SettingsStore } = require('./js/settings');
+const { SettingsStore, DEFAULT_RELEASES_PAGE_URL } = require('./js/settings');
 const { LibraryIndex } = require('./js/library');
 const { PipelineManager } = require('./js/pipeline');
 const { LyricsCache } = require('./js/lyrics-cache');
@@ -1356,6 +1356,22 @@ if (!gotLock) {
   ipcMain.handle('update:open-settings', () => {
     openSettingsWindow();
     return { ok: true };
+  });
+
+  // v1.5.8 修订：检查 / 下载失败时给一条能自己走通的路——打开官方发布页手动下载安装包。
+  // 网络不通时用户至少知道去哪下，不会对着「连接更新源超时」卡死；地址取内置同源常量，不两处硬编码。
+  ipcMain.handle('update:open-releases', () => {
+    try {
+      shell.openExternal(DEFAULT_RELEASES_PAGE_URL);
+      return { ok: true, url: DEFAULT_RELEASES_PAGE_URL };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'open-external-failed',
+        message: '无法自动打开浏览器，请手动访问：' + DEFAULT_RELEASES_PAGE_URL,
+        url: DEFAULT_RELEASES_PAGE_URL,
+      };
+    }
   });
 
   // v1.4：读取 / 写入「关闭窗口行为」。不传 value 即读取；写入时由 SettingsStore 归一化非法值

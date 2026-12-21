@@ -31,6 +31,8 @@ const els = {
   errorBox: document.getElementById('errorBox'),
   recheckBtn: document.getElementById('recheckBtn'),
   retryBtn: document.getElementById('retryBtn'),
+  // v1.5.8 修订：检查 / 下载失败时的手动兜底入口（打开官方发布页）
+  openPageBtn: document.getElementById('openPageBtn'),
   laterBtn: document.getElementById('laterBtn'),
   updateBtn: document.getElementById('updateBtn'),
 };
@@ -125,6 +127,7 @@ function resetActions() {
   els.updateBox.hidden = true;
   els.updateBtn.hidden = true;
   els.retryBtn.hidden = true;
+  els.openPageBtn.hidden = true;
   els.laterBtn.hidden = true;
   hideProgress();
 }
@@ -137,6 +140,8 @@ function renderResult(res) {
     setStatus('检查更新失败', 'error');
     // v1.5.8：本地源与远程源的失败原因已拆细，直接展示主进程给到的具体说明
     showError((res && res.message) || '无法读取更新信息，请确认更新源地址或本地文件夹可用');
+    // v1.5.8 修订：检查失败时给一条能自己走通的路（打开发布页手动下载），不再让用户对着红字卡死
+    els.openPageBtn.hidden = false;
     els.laterBtn.hidden = false;
     return;
   }
@@ -206,6 +211,8 @@ function enterVerified(res) {
   els.updateBtn.disabled = false;
   els.updateBtn.textContent = '立即升级';
   els.retryBtn.hidden = true;
+  // 校验通过就不再需要手动兜底入口
+  els.openPageBtn.hidden = true;
   els.laterBtn.hidden = false;
   const size = res && res.size ? formatSize(res.size) : '';
   setStatus('校验通过，等待确认关闭程序升级', 'has-update');
@@ -220,6 +227,7 @@ function enterFailed(res) {
   els.updateBtn.disabled = false;
   els.updateBtn.textContent = '立即更新';
   els.retryBtn.hidden = false;
+  els.openPageBtn.hidden = false;
   els.laterBtn.hidden = false;
   setStatus('下载不完整，旧版继续运行', 'error');
   const kept = res && res.keptPath ? '\n保留的临时包：' + baseName(res.keptPath) : '';
@@ -348,7 +356,12 @@ document.addEventListener('DOMContentLoaded', () => {
     if (els.updateBtn.textContent === '立即升级') onCommit();
     else onUpdate();
   });
-  els.retryBtn.addEventListener('click', onRetry);
+    els.retryBtn.addEventListener('click', onRetry);
+  // v1.5.8 修订：失败态【打开发布页】——检查或下载走不通时，用户至少能自己拿到安装包
+  els.openPageBtn.addEventListener('click', () => {
+    const api = window.lyricsAPI && window.lyricsAPI.update;
+    if (api && typeof api.openReleases === 'function') api.openReleases();
+  });
 
   // v1.5.8 纠偏（r92）：原 chooseSourceBtn「在设置中修改更新源」监听已删除——
   // 更新来源固定为官方服务器，界面无需任何跳过去改源的入口。
@@ -386,6 +399,7 @@ document.addEventListener('DOMContentLoaded', () => {
         els.updateBtn.hidden = false;
         els.updateBtn.disabled = false;
         els.updateBtn.textContent = '立即更新';
+        els.openPageBtn.hidden = false;
         setStatus('更新失败，旧版继续运行', 'error');
         showError(status.message || '启动安装程序失败，旧版继续运行');
       }

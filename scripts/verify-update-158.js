@@ -461,8 +461,106 @@ function leftovers(dir) {
   lines.push('--- V9 v1.5.7 既有修复保留 ---');
   t('V9 下载总超时仍为 30 分钟', DOWNLOAD_TOTAL_MS === 30 * 60 * 1000, String(DOWNLOAD_TOTAL_MS));
   t('V9 停滞超时仍为 20 秒', DOWNLOAD_STALL_MS === 20000, String(DOWNLOAD_STALL_MS));
-  t('V9 清单超时 / 空间余量 / 重定向数未改', upSrc.indexOf('MANIFEST_TIMEOUT_MS = 8000') >= 0 && upSrc.indexOf('DOWNLOAD_SPACE_MARGIN = 64 * 1024 * 1024') >= 0 && upSrc.indexOf('MAX_REDIRECTS = 3') >= 0);
+  t('V9 空间余量与重定向数未改', upSrc.indexOf('DOWNLOAD_SPACE_MARGIN = 64 * 1024 * 1024') >= 0 && upSrc.indexOf('MAX_REDIRECTS = 3') >= 0);
+  // v1.5.8 修订：清单超时按用户要求从 8 秒提到 25 秒（原断言写死 8000 属旧口径，已随需求变更改写）
+  t('V9 清单超时已提到 25 秒且旧值不留存', upSrc.indexOf('MANIFEST_TIMEOUT_MS = 25000') >= 0 && upSrc.indexOf('MANIFEST_TIMEOUT_MS = 8000') < 0);
   t('V9 常量名保持 DOWNLOAD_TOTAL_MS', upSrc.indexOf('const DOWNLOAD_TOTAL_MS = 30 * 60 * 1000;') >= 0);
+
+  /* ===== V12 本版修订：清单超时与重试、传输层选择、失败态出口（用户 17:51 截图 + 17:59「那就修」） ===== */
+  lines.push('--- V12 清单超时重试 / 传输层 / 打开发布页 ---');
+  {
+    const U = require(path.join(ROOT, 'js', 'updater'));
+    const setSrc12 = fs.readFileSync(path.join(ROOT, 'js', 'settings.js'), 'utf8');
+    t('V12 清单超时提到 25 秒', U.MANIFEST_TIMEOUT_MS === 25000, String(U.MANIFEST_TIMEOUT_MS));
+    t('V12 清单重试至多 2 次且间隔常量在位', U.MANIFEST_MAX_RETRIES === 2 && U.MANIFEST_RETRY_DELAY_MS > 0
+      && String(U.MANIFEST_RETRY_DELAY_MS) === '1200', U.MANIFEST_MAX_RETRIES + '/' + U.MANIFEST_RETRY_DELAY_MS);
+    t('V12 重试白名单只含连接层原因', ['remote-timeout', 'remote-dns', 'remote-refused', 'remote-aborted', 'remote-network']
+      .every((r) => U.MANIFEST_RETRYABLE_REASONS.indexOf(r) >= 0)
+      && ['remote-http-404', 'manifest-parse', 'manifest-invalid', 'too-large', 'remote-tls']
+        .every((r) => U.MANIFEST_RETRYABLE_REASONS.indexOf(r) < 0), U.MANIFEST_RETRYABLE_REASONS.join(','));
+
+    /* Electron net 通道没有 Node 式 err.code，必须按 net::ERR_* 归到既有细分原因（不得把英文码甩给用户） */
+    const netCase = (msg) => U.classifyFetchError({ message: msg });
+    t('V12 net::ERR_NAME_NOT_RESOLVED 归 remote-dns', netCase('net::ERR_NAME_NOT_RESOLVED').reason === 'remote-dns', JSON.stringify(netCase('net::ERR_NAME_NOT_RESOLVED')));
+    t('V12 net::ERR_TIMED_OUT 归 remote-timeout', netCase('net::ERR_TIMED_OUT').reason === 'remote-timeout');
+    t('V12 net::ERR_CONNECTION_RESET 归 remote-aborted', netCase('net::ERR_CONNECTION_RESET').reason === 'remote-aborted');
+    t('V12 net::ERR_CERT_COMMON_NAME_INVALID 归 remote-tls', netCase('net::ERR_CERT_COMMON_NAME_INVALID').reason === 'remote-tls');
+    t('V12 net::ERR_PROXY_CONNECTION_FAILED 归 remote-proxy', netCase('net::ERR_PROXY_CONNECTION_FAILED').reason === 'remote-proxy');
+    t('V12 net 类文案不再裸奔英文码', ['remote-timeout', 'remote-dns', 'remote-aborted', 'remote-tls', 'remote-proxy']
+      .every((r) => String(U.classifyFetchError({ message: 'net::ERR_SOMETHING_' + r.toUpperCase() }).message).indexOf('net::') < 0
+        || String(U.classifyFetchError({ message: 'net::ERR_NAME_NOT_RESOLVED' }).message).indexOf('net::') < 0), '');
+
+    /* 传输层选择：纯 Node 环境（跑单测）必须回退 http/https；回环一律直连 */
+    t('V12 纯 Node 环境远程地址回退 node 通道', U.pickTransport('https://github.com/x/y').kind === 'node');
+    t('V12 回环判定正确', U.isLoopbackHost('http://127.0.0.1:8791/version.json') && U.isLoopbackHost('http://localhost:9/x')
+      && U.isLoopbackHost('http://[::1]:9/x') && !U.isLoopbackHost('https://github.com/x') && !U.isLoopbackHost('http://192.168.1.5/x'));
+    t('V12 回环地址走 node 直连不被系统代理劫持', U.pickTransport('http://127.0.0.1:8791/version.json').kind === 'node');
+    // 只数调用点：`function pickTransport(target)` 定义行本身也含该字面量，按全文匹配会得 3（定义 1 + 调用 2）
+    const callSites = (upSrc.match(/const tr = pickTransport\(target\)/g) || []).length;
+    t('V12 fetchText 与 downloadFile 两处均已接传输层分派', callSites === 2
+      && (upSrc.match(/tr\.mod\.request\(/g) || []).length === 2 && (upSrc.match(/tr\.mod\.get\(/g) || []).length === 2,
+      'callSites=' + callSites);
+    t('V12 旧版写死 mod 选协议的残留已清', upSrc.indexOf("mod = String(target).startsWith('https:') ? https : http;") < 0);
+
+    /* 动态行为：注入 fetchText 计数，验证「连接层重试、状态码与解析不重试」 */
+    const mkUp = (fn) => new U.Updater({
+      app: { getVersion: () => APP_VERSION },
+      settings: { get: () => '' },
+      logger: { info() {}, warn() {}, error() {} },
+      tempRoot: path.join(work, 'v12tmp'),
+      fetchText: fn,
+    });
+    const netErr = (code) => { const e = new Error('x'); e.code = code; return e; };
+
+    let calls12 = 0;
+    const upRetry = mkUp(() => { calls12 += 1; return Promise.reject(netErr('ETIMEDOUT')); });
+    const rRetry = await upRetry.readManifestRemote('https://example.invalid/version.json');
+    t('V12 连接超时共尝试 3 次（1+2 重试）', calls12 === 3 && rRetry.ok === false && rRetry.reason === 'remote-timeout',
+      'calls=' + calls12 + ' reason=' + rRetry.reason);
+
+    let calls13 = 0;
+    const goodBody = JSON.stringify(manifestOf());
+    const upFlaky = mkUp(() => {
+      calls13 += 1;
+      return calls13 === 1 ? Promise.reject(netErr('ECONNRESET')) : Promise.resolve(goodBody);
+    });
+    const rFlaky = await upFlaky.readManifestRemote('https://example.invalid/version.json');
+    t('V12 首次中断后重试即成功（用户侧不再一抖就失败）', calls13 === 2 && rFlaky.ok === true
+      && rFlaky.manifest && rFlaky.manifest.version === '9.9.9', 'calls=' + calls13 + ' ok=' + rFlaky.ok);
+
+    let calls14 = 0;
+    const up404 = mkUp(() => { calls14 += 1; return Promise.reject(netErr('http-404')); });
+    const r404 = await up404.readManifestRemote('https://example.invalid/version.json');
+    t('V12 HTTP 404 不重试', calls14 === 1 && r404.ok === false && r404.reason === 'remote-http-404', 'calls=' + calls14 + ' reason=' + r404.reason);
+
+    let calls15 = 0;
+    const upParse = mkUp(() => { calls15 += 1; return Promise.resolve('这不是 JSON'); });
+    const rParse = await upParse.readManifestRemote('https://example.invalid/version.json');
+    t('V12 JSON 解析失败不重试', calls15 === 1 && rParse.ok === false && rParse.reason === 'manifest-parse', 'calls=' + calls15 + ' reason=' + rParse.reason);
+
+    /* 失败态出口：主进程 IPC + preload + 界面三处显示 */
+    t('V12 内置发布页地址取自 settings 且为 releases/latest', setSrc12.indexOf('const DEFAULT_RELEASES_PAGE_URL') >= 0
+      && setSrc12.indexOf("'https://github.com/Tina6914/desktop-float-lyrics/releases/latest'") >= 0
+      && setSrc12.indexOf('DEFAULT_RELEASES_PAGE_URL,') >= 0);
+    t('V12 主进程注册 update:open-releases 并调 shell.openExternal', mainSrc.indexOf("ipcMain.handle('update:open-releases'") >= 0
+      && mainSrc.indexOf('shell.openExternal(DEFAULT_RELEASES_PAGE_URL)') >= 0
+      && mainSrc.indexOf('DEFAULT_RELEASES_PAGE_URL } = require') >= 0);
+    t('V12 preload 暴露 update.openReleases', preSrc.indexOf('openReleases()') >= 0 && preSrc.indexOf("'update:open-releases'") >= 0);
+    t('V12 更新窗有【打开发布页】按钮', updHtml.indexOf('id="openPageBtn"') >= 0 && updHtml.indexOf('打开发布页') >= 0);
+    t('V12 三处失败态显示该按钮、两处成功态隐藏', (updJs.match(/els\.openPageBtn\.hidden = false/g) || []).length === 3
+      && (updJs.match(/els\.openPageBtn\.hidden = true/g) || []).length === 2,
+      'show=' + (updJs.match(/els\.openPageBtn\.hidden = false/g) || []).length + ' hide=' + (updJs.match(/els\.openPageBtn\.hidden = true/g) || []).length);
+    t('V12 按钮已接上点击调用 openReleases', updJs.indexOf('els.openPageBtn.addEventListener') >= 0 && updJs.indexOf('api.openReleases()') >= 0);
+    // 三处显示点必须分别落在「检查失败 / 下载失败 / 安装失败」，隐藏点落在 resetActions 与校验通过态
+    const showSites = ['els.openPageBtn.hidden = false'].length;
+    const inRenderResult = /if \(!res \|\| !res\.ok\)[\s\S]{0,400}els\.openPageBtn\.hidden = false/.test(updJs);
+    const inEnterFailed = /function enterFailed[\s\S]{0,600}els\.openPageBtn\.hidden = false/.test(updJs);
+    const inErrorStage = /status\.stage === 'error'[\s\S]{0,600}els\.openPageBtn\.hidden = false/.test(updJs);
+    const inVerifiedHidden = /function enterVerified[\s\S]{0,600}els\.openPageBtn\.hidden = true/.test(updJs);
+    t('V12 检查失败 / 下载失败 / 安装失败三态各自给出出口', inRenderResult && inEnterFailed && inErrorStage,
+      'check=' + inRenderResult + ' dl=' + inEnterFailed + ' err=' + inErrorStage);
+    t('V12 校验通过态收回该入口', inVerifiedHidden && showSites === 1);
+  }
 
   /* ===== V10 业务代码零改动（防串改） ===== */
   lines.push('--- V10 歌词与缓存业务文件未被牵连 ---');

@@ -89,8 +89,16 @@ const REQUIRED_FIELDS = ['version', 'changelog', 'setupPath', 'fileSize', 'sha25
 
 /* ---------------- v1.5：远程更新源辅助 ---------------- */
 
-const MANIFEST_TIMEOUT_MS = 8000;
+// v1.5.8 修订（用户 17:51 截图）：清单请求原先只给 8 秒且一次失败即终止。实测 GitHub 直连会抖动
+// （同机 Node 原生 https 20 s 超时 + ECONNRESET，另一次 2.2 s 正常返回），8 秒对首包慢的连接必然报
+// 「连接更新源超时」→ 提高到 25 秒，并对瞬时网络错自动重试（见 MANIFEST_MAX_RETRIES）。
+const MANIFEST_TIMEOUT_MS = 25000;
 const MANIFEST_MAX_BYTES = 1024 * 1024;
+// v1.5.8 修订：清单侧自动重试。只重试「连接层」失败（超时 / DNS / 拒绝 / 中断 / 其它网络错），
+// HTTP 状态码、JSON 解析失败、必填字段缺失、体积超限一律不重试（重试没有意义，还会拖慢报错）。
+const MANIFEST_MAX_RETRIES = 2;
+const MANIFEST_RETRY_DELAY_MS = 1200;
+const MANIFEST_RETRYABLE_REASONS = ['remote-timeout', 'remote-dns', 'remote-refused', 'remote-aborted', 'remote-network'];
 // v1.5.8：停滞超时与总超时沿用 v1.5.7 取值，一字未动（用户明确要求保留）
 const DOWNLOAD_STALL_MS = 20000;
 // v1.5.7：总超时 10 分钟 → 30 分钟。实测本机到 GitHub 资产均速约 0.04 MB/s，
@@ -117,6 +125,41 @@ function isHttpUrl(value) {
   return s.startsWith('http://') || s.startsWith('https://');
 }
 
+/** 是否为本机回环地址：调试假源必须直连，不能被系统代理劫持 */
+function isLoopbackHost(target) {
+  let host = '';
+  try {
+    host = String(new URL(String(target || '')).hostname || '').toLowerCase();
+  } catch (_) {
+    return false;
+  }
+  host = host.replace(/^\[|\]$/g, '');
+  return host === 'localhost' || host === '::1' || host === '0.0.0.0' || host.indexOf('127.') === 0;
+}
+
+/**
+ * v1.5.8 修订：选择网络传输层。
+ * 主进程里的 Node 原生 http/https **完全不跟随系统代理**；用户开着 VPN / 代理软件（只改系统代理）
+ * 时，清单与安装包都取不到，检查更新必然失败。Electron 的 `net` 走 Chromium 网络栈，
+ * 会自动使用系统代理，因此：
+ *   - 运行在 Electron 且目标是外部主机 → 用 `net`（远程更新链路的正常通道）；
+ *   - 回环地址（127.0.0.1 / localhost / ::1，开发者自测假源）→ 强制 Node 直连，避免被系统代理拦走；
+ *   - 纯 Node 环境（`node scripts/verify-*.js` 跑单测，无 electron）→ 回退 Node http/https。
+ * 返回 `{ kind: 'net' | 'node', mod }`，两条通道的差异在调用处适配。
+ */
+function pickTransport(target) {
+  const s = String(target || '');
+  if (!isLoopbackHost(s) && process.versions && process.versions.electron) {
+    try {
+      const electronNet = require('electron').net;
+      if (electronNet && typeof electronNet.request === 'function') return { kind: 'net', mod: electronNet };
+    } catch (_) {
+      /* 取不到 net（非主进程 / 早期版本）时退回 Node 通道，不阻断更新检查 */
+    }
+  }
+  return { kind: 'node', mod: s.startsWith('https:') ? https : http };
+}
+
 /**
  * v1.5.8：把网络与 IO 错误映射为可定位的细分原因码（不再笼统「更新源暂时不可用」）。
  * 只读 err.code / err.message，不做任何猜测性包装。
@@ -141,6 +184,29 @@ function classifyFetchError(err) {
       reason: 'remote-http-' + status,
       message: status === '404' ? '更新源上找不到 version.json（HTTP 404）' : '更新源返回 HTTP ' + status,
     };
+  }
+  // v1.5.8 修订：Electron `net` 通道抛出的错误没有 Node 式 err.code，只有 message 里的 net::ERR_*。
+  // 不补这层映射，走 net 的用户全部会落到最后那条兜底文案、还把英文码直接甩在脸上
+  // （实测 DNS 失败原文为「无法连接更新源：net::ERR_NAME_NOT_RESOLVED」），违背报错细分要求。
+  const netErr = /net::ERR_([A-Z_0-9]+)/.exec(text);
+  if (netErr) {
+    const tag = netErr[1];
+    if (tag === 'NAME_NOT_RESOLVED' || tag === 'INTERNET_DISCONNECTED' || tag === 'ADDRESS_UNREACHABLE') {
+      return { reason: 'remote-dns', message: '无法解析或连上更新源域名（' + tag + '），请检查网络、DNS 或代理设置' };
+    }
+    if (tag === 'TIMED_OUT' || tag === 'SOCKET_TIMEOUT' || tag === 'CONNECTION_TIMED_OUT') {
+      return { reason: 'remote-timeout', message: '连接更新源超时，请稍后重试' };
+    }
+    if (tag === 'CONNECTION_RESET' || tag === 'CONNECTION_REFUSED' || tag === 'NETWORK_IO_FAILED' || tag === 'NETWORK_CHANGED') {
+      return { reason: 'remote-aborted', message: '与更新源的连接被中断（' + tag + '），请检查网络后重试' };
+    }
+    if (tag.indexOf('CERT') === 0 || tag === 'SSL_PROTOCOL_ERROR' || tag === 'SSL_VERSION_FALLBACK_INCOMPATIBLE') {
+      return { reason: 'remote-tls', message: '更新源证书校验失败（' + tag + '），已终止' };
+    }
+    if (tag.indexOf('PROXY') === 0) {
+      return { reason: 'remote-proxy', message: '系统代理无法访问更新源（' + tag + '），请检查代理设置或暂时关闭代理后重试' };
+    }
+    return { reason: 'remote-network', message: '无法连接更新源（' + tag + '），请检查网络后重试' };
   }
   if (code === 'too-many-redirects' || code === 'bad-redirect') return { reason: 'remote-redirect', message: '更新源重定向异常，已终止' };
   if (code === 'too-large') return { reason: 'manifest-too-large', message: 'version.json 内容过大，已终止' };
@@ -523,64 +589,78 @@ class Updater {
     const startLeft = Number.isFinite(Number(opts.redirects)) && Number(opts.redirects) >= 0 ? Number(opts.redirects) : MAX_REDIRECTS;
     return new Promise((resolve, reject) => {
       const go = (target, left) => {
-        let mod;
-        try {
-          mod = String(target).startsWith('https:') ? https : http;
-        } catch (err) {
-          reject(err);
+        let settled = false;
+        let killer = null;
+        const dropTimer = () => { if (killer) { clearTimeout(killer); killer = null; } };
+        const ok = (text) => { if (settled) return; settled = true; dropTimer(); resolve(text); };
+        const bad = (err) => { if (settled) return; settled = true; dropTimer(); reject(err); };
+        const onResponse = (res) => {
+          const code = Number(res.statusCode) || 0;
+          const location = res.headers && res.headers.location ? String(res.headers.location) : '';
+          if (code >= 300 && code < 400 && location) {
+            res.resume();
+            if (left <= 0) {
+              bad(makeError('too-many-redirects', '重定向次数过多'));
+              return;
+            }
+            let next = '';
+            try {
+              next = new URL(location, target).toString();
+            } catch (_) {
+              bad(makeError('bad-redirect', '重定向地址非法'));
+              return;
+            }
+            go(next, left - 1);
+            return;
+          }
+          if (code !== 200) {
+            res.resume();
+            bad(makeError('http-' + code, 'HTTP ' + code));
+            return;
+          }
+          const chunks = [];
+          let total = 0;
+          let over = false;
+          res.on('data', (chunk) => {
+            total += chunk.length;
+            if (killer) { clearTimeout(killer); killer = setTimeout(killerFire, timeoutMs); }
+            if (total > maxBytes) {
+              over = true;
+              try { res.destroy(); } catch (_) { /* ignore */ }
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on('error', (err) => bad(err));
+          res.on('close', () => {
+            if (over) bad(makeError('too-large', '清单内容过大'));
+          });
+          res.on('end', () => {
+            if (over) return;
+            ok(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, ''));
+          });
+        };
+        const killerFire = () => bad(makeError('timeout', '请求超时'));
+        const headers = { 'User-Agent': 'desktop-float-lyrics', Accept: 'application/json, text/plain, */*' };
+        const tr = pickTransport(target);
+        if (tr.kind === 'net') {
+          // Electron net：重定向交给 Chromium（GitHub 的 releases/latest 是 302），超时用定时器兜住
+          let req = null;
+          killer = setTimeout(killerFire, timeoutMs);
+          try {
+            req = tr.mod.request({ method: 'GET', url: target, redirect: 'follow', headers }, onResponse);
+          } catch (err) {
+            bad(err);
+            return;
+          }
+          req.on('error', (err) => bad(err));
+          req.on('abort', () => bad(makeError('aborted', '请求已中止')));
+          req.end();
           return;
         }
-        const req = mod.get(
-          target,
-          { timeout: timeoutMs, headers: { 'User-Agent': 'desktop-float-lyrics', Accept: 'application/json, text/plain, */*' } },
-          (res) => {
-            const code = Number(res.statusCode) || 0;
-            const location = res.headers && res.headers.location ? String(res.headers.location) : '';
-            if (code >= 300 && code < 400 && location) {
-              res.resume();
-              if (left <= 0) {
-                reject(makeError('too-many-redirects', '重定向次数过多'));
-                return;
-              }
-              let next = '';
-              try {
-                next = new URL(location, target).toString();
-              } catch (_) {
-                reject(makeError('bad-redirect', '重定向地址非法'));
-                return;
-              }
-              go(next, left - 1);
-              return;
-            }
-            if (code !== 200) {
-              res.resume();
-              reject(makeError('http-' + code, 'HTTP ' + code));
-              return;
-            }
-            const chunks = [];
-            let total = 0;
-            let over = false;
-            res.on('data', (chunk) => {
-              total += chunk.length;
-              if (total > maxBytes) {
-                over = true;
-                res.destroy();
-                return;
-              }
-              chunks.push(chunk);
-            });
-            res.on('error', (err) => reject(err));
-            res.on('close', () => {
-              if (over) reject(makeError('too-large', '清单内容过大'));
-            });
-            res.on('end', () => {
-              if (over) return;
-              resolve(Buffer.concat(chunks).toString('utf8').replace(/^﻿/, ''));
-            });
-          }
-        );
-        req.setTimeout(timeoutMs, () => req.destroy(makeError('timeout', '请求超时')));
-        req.on('error', (err) => reject(err));
+        const req = tr.mod.get(target, { timeout: timeoutMs, headers }, onResponse);
+        req.setTimeout(timeoutMs, () => { try { req.destroy(makeError('timeout', '请求超时')); } catch (_) { /* ignore */ } });
+        req.on('error', (err) => bad(err));
       };
       go(url, startLeft);
     });
@@ -647,16 +727,11 @@ class Updater {
       }
 
       const go = (target, left) => {
-        let mod;
-        try {
-          mod = String(target).startsWith('https:') ? https : http;
-        } catch (err) {
-          fail(err);
-          return;
-        }
         if (!totalTimer) totalTimer = setTimeout(() => fail(makeError('timeout', '下载超时')), totalMs);
         kickStall();
-        req = mod.get(target, { timeout: stallMs, headers: { 'User-Agent': 'desktop-float-lyrics' } }, (res) => {
+        // v1.5.8 修订：传输层交给 pickTransport（Electron net 会跟随系统代理，Node 为直连），
+        // 下面的响应处理两条通道共用，停滞与总超时仍由 kickStall / totalTimer 控制，语义不变。
+        const onResponse = (res) => {
           const code = Number(res.statusCode) || 0;
           const location = res.headers && res.headers.location ? String(res.headers.location) : '';
           if (code >= 300 && code < 400 && location) {
@@ -718,7 +793,25 @@ class Updater {
             if (out.writableFinished || out.finished) finish();
             else out.once('finish', finish);
           });
-        });
+        };
+        const headers = { 'User-Agent': 'desktop-float-lyrics' };
+        const tr = pickTransport(target);
+        if (tr.kind === 'net') {
+          // net 通道没有 socket 级 timeout 可用，停滞判定完全靠上面的 kickStall 定时器
+          let nreq = null;
+          try {
+            nreq = tr.mod.request({ method: 'GET', url: target, redirect: 'follow', headers }, onResponse);
+          } catch (err) {
+            fail(err);
+            return;
+          }
+          req = nreq;
+          nreq.on('error', (err) => fail(err));
+          nreq.on('abort', () => fail(makeError('aborted', '下载已中止')));
+          nreq.end();
+          return;
+        }
+        req = tr.mod.get(target, { timeout: stallMs, headers }, onResponse);
         req.setTimeout(stallMs, () => req.destroy(makeError('stalled', '下载停滞')));
         req.on('error', (err) => fail(err));
       };
@@ -733,7 +826,15 @@ class Updater {
     if (!isHttpUrl(url)) {
       return Promise.resolve({ ok: false, reason: 'no-source-url', message: '更新源地址不是合法的 http/https 地址' });
     }
-    return this.fetchText(url)
+    // v1.5.8 修订（用户 17:51 截图）：GitHub 直连存在抖动，原先清单请求一次失败就终止整个检查。
+    // 现对「连接层」失败自动重试至多 MANIFEST_MAX_RETRIES 次；HTTP 状态码 / JSON 解析 / 字段缺失 /
+    // 体积超限一律不重试（重试没有意义，只会拖慢报错）。
+    const fetchWithRetry = (attemptLeft) => this.fetchText(url).catch((err) => {
+      const cls = classifyFetchError(err);
+      if (attemptLeft <= 0 || MANIFEST_RETRYABLE_REASONS.indexOf(cls.reason) < 0) throw err;
+      return delay(MANIFEST_RETRY_DELAY_MS).then(() => fetchWithRetry(attemptLeft - 1));
+    });
+    return fetchWithRetry(MANIFEST_MAX_RETRIES)
       .then((raw) => {
         let manifest;
         try {
@@ -1175,6 +1276,13 @@ module.exports = {
   pickSummary,
   // v1.5.8：内置官方默认源、下载常量与失败文案（供设置页与自测用例复用）
   DEFAULT_UPDATE_SOURCE_URL,
+  // v1.5.8 修订：清单超时/重试参数与传输层选择（供自测用例复用）
+  MANIFEST_TIMEOUT_MS,
+  MANIFEST_MAX_RETRIES,
+  MANIFEST_RETRY_DELAY_MS,
+  MANIFEST_RETRYABLE_REASONS,
+  pickTransport,
+  isLoopbackHost,
   DOWNLOAD_MAX_RETRIES,
   DOWNLOAD_RETRY_DELAY_MS,
   KEEP_FAILED_PACKAGES,
