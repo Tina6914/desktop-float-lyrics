@@ -70,15 +70,12 @@
     }, 2500);
   });
 
-  /* ---------------- v1.5：自动更新检查开关与更新源地址 ---------------- */
+  /* ------- v1.5.8 纠偏（r92）：只保留「自动更新检查」开关，更新源固定为官方网络源、不可配置 ------- */
   const toggle = document.getElementById('updateCheckToggle');
   const checkDesc = document.getElementById('updateCheckDesc');
-  const sourceInput = document.getElementById('updateSourceInput');
-  const saveSourceBtn = document.getElementById('saveSourceBtn');
-  const clearSourceBtn = document.getElementById('clearSourceBtn');
-  const sourceDesc = document.getElementById('updateSourceDesc');
+  const sourceText = document.getElementById('updateSourceText');
 
-  const CHECK_ON = '开启后，程序启动时会读取下方更新源地址里的 version.json，与当前版本对比，发现新版本才弹窗提醒。';
+  const CHECK_ON = '开启后，程序启动时会自动从官方服务器检查新版本，发现新版本才弹窗提醒。';
   const CHECK_OFF = '已关闭：启动时不再检查更新。需要时仍可在托盘菜单「检查更新」手动进行。';
 
   let checkEnabled = true;
@@ -91,25 +88,31 @@
     checkDesc.textContent = checkEnabled ? CHECK_ON : CHECK_OFF;
   }
 
-  function renderUrl(value) {
-    const url = String(value || '');
-    if (document.activeElement !== sourceInput) sourceInput.value = url;
-    sourceDesc.textContent = url ? '当前地址：' + url : '未配置更新源地址，自动检查将静默跳过，不影响其他功能。';
+  /** v1.5.8 纠偏（r92）：只读展示当前生效的更新来源，前端不提供任何编辑入口 */
+  function renderSource(info) {
+    if (!sourceText) return;
+    const isDebug = !!info && info.sourceFrom === 'debug';
+    const kind = info && info.sourceKind === 'local'
+      ? '本地调试目录'
+      : '官方服务器（GitHub Releases）';
+    const addr = info && info.effective ? info.effective : '';
+    sourceText.textContent = '更新来源：' + kind + (addr ? ' → ' + addr : '')
+      + (isDebug ? '（开发者调试通道）' : '（固定，不可修改）');
   }
 
   async function loadUpdateConfig() {
     if (!api || typeof api.getUpdateConfig !== 'function') {
       renderCheck(true);
-      renderUrl('');
+      renderSource(null);
       return;
     }
     try {
       const res = await api.getUpdateConfig();
       renderCheck(!(res && res.enabled === false));
-      renderUrl(res && res.url);
+      renderSource(res);
     } catch (err) {
       renderCheck(true);
-      renderUrl('');
+      renderSource(null);
     }
   }
 
@@ -132,7 +135,7 @@
       return;
     }
     renderCheck(res.enabled);
-    renderUrl(res.url);
+    renderSource(res);
     saveState.textContent = feedback || '已保存，立即生效';
     if (updateTimer) clearTimeout(updateTimer);
     updateTimer = setTimeout(() => {
@@ -145,16 +148,8 @@
     saveUpdateConfig({ enabled: next }, '已保存，自动更新检查' + (next ? '开启' : '关闭'));
   });
 
-  saveSourceBtn.addEventListener('click', () => saveUpdateConfig({ url: sourceInput.value }, '更新源地址已保存'));
-
-  clearSourceBtn.addEventListener('click', () => {
-    sourceInput.value = '';
-    saveUpdateConfig({ url: '' }, '已清除更新源地址');
-  });
-
-  sourceInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') saveUpdateConfig({ url: sourceInput.value }, '更新源地址已保存');
-  });
+  // v1.5.8 纠偏（r92）：原「保存更新源 / 恢复默认 / 浏览文件夹 / 回车保存」四个入口已整体移除，
+  // 用户侧只剩一个开关，更新来源由主进程回传后只读展示（见 renderSource）。
 
   closeBtn.addEventListener('click', () => {
     if (winApi && typeof winApi.close === 'function') winApi.close();

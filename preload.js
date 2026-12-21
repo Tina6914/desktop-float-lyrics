@@ -86,6 +86,8 @@ contextBridge.exposeInMainWorld('lyricsAPI', {
     setUpdateConfig(payload) {
       return ipcRenderer.invoke('settings:update-config', payload);
     },
+    // v1.5.8 纠偏（r92）：更新源不可配置，resetUpdateSource 通道已移除，
+    // setUpdateConfig 仅接受 { enabled } 开关字段
   },
 
   // v1.4：设置窗口自身控制
@@ -159,9 +161,9 @@ contextBridge.exposeInMainWorld('lyricsAPI', {
     },
   },
 
-  // v1.2：本地简易更新（检查 / 复制校验 / 准备安装 / 选择更新源）
+  // v1.2 / v1.5.8：更新（检查 / 下载阶段 / 安装准备阶段 / 状态恢复）
   update: {
-    // 读取当前版本、运行形态、更新源目录
+    // 读取当前版本、运行形态、生效更新源（含内置默认标注）
     source() {
       return ipcRenderer.invoke('update:source');
     },
@@ -169,19 +171,33 @@ contextBridge.exposeInMainWorld('lyricsAPI', {
     check() {
       return ipcRenderer.invoke('update:check');
     },
-    // 立即更新：复制安装包到临时目录并校验 SHA-256，成功后准备安装
+    // v1.5.8 下载阶段：下载安装包到临时目录并做「完整 + 大小 + SHA-256」三重校验；
+    // 校验通过后主进程才弹「需要关闭桌面悬浮歌词」确认框
     apply() {
       return ipcRenderer.invoke('update:apply');
     },
-    // 选择本地 / 局域网更新源目录
-    chooseSource() {
-      return ipcRenderer.invoke('update:choose-source');
+    // v1.5.8：校验失败后重试（停滞 / 大小不符此前已自动重试 3 次）
+    retry() {
+      return ipcRenderer.invoke('update:retry');
     },
-    // 安装准备阶段的状态（如启动安装程序失败）
+    // v1.5.8：已校验通过但先前选了「稍后再说」，之后可从这里直接升级
+    commit() {
+      return ipcRenderer.invoke('update:commit');
+    },
+    // v1.5.8：重开更新窗时恢复进行中的下载状态与进度
+    state() {
+      return ipcRenderer.invoke('update:state');
+    },
+    // v1.5.8：跳设置页查看当前更新设置（更新源本身已不可配置）
+    openSettings() {
+      return ipcRenderer.invoke('update:open-settings');
+    },
+    // v1.5.8 纠偏（r92）：chooseSource（选本地更新源目录）已随该能力移除
+    // 下载与安装准备阶段的状态推送（进度 / 校验结果 / 失败原因）
     onStatus(callback) {
       return subscribe('update:status', callback);
     },
-    // 以后再说 / 关闭更新窗口
+    // 以后再说 / 关闭更新窗口（关闭不影响进行中的下载）
     dismiss() {
       ipcRenderer.send('update:dismiss');
     },

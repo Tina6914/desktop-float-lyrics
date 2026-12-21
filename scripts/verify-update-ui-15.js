@@ -132,7 +132,10 @@ fs.writeFileSync(
       announceUnknownLibrary: false,
       closeWindowAction: 'tray',
       updateCheckEnabled: true,
-      updateSourceUrl: 'http://127.0.0.1:' + PORT + '/' + SCENARIO,
+      // v1.5.8 纠偏（r93）：这里故意写入一个指向历史版本的钉版地址，用于验证「遗留配置被忽略」。
+      // 真实假源改由下面的开发者调试环境变量注入，配置项已不参与生效链。
+      updateSourceUrl: 'https://github.com/Tina6914/desktop-float-lyrics/releases/download/v1.5.7/version.json',
+      updateSourceDir: 'E:\\should-be-ignored',
     },
     null,
     2
@@ -143,12 +146,30 @@ fs.writeFileSync(
 const exeStatBefore = fs.statSync(process.execPath);
 const tempBefore = new Set(fs.readdirSync(os.tmpdir()));
 
+// v1.5.8 起校验失败不再静默删除半截包：tempRoot 内按时间戳保留最近 1 件供【重试】续用，
+// 因此本用例改用「点击前快照 + 新增保留件计数 ≤1」判定，而不是旧的「无任何残留」。
+const updTemp = path.join(os.tmpdir(), 'desktop-float-lyrics-update');
+function snapshotPackages(dir) {
+  try {
+    return new Set(fs.readdirSync(dir).filter((f) => /^dfl-(installer|portable)-/.test(f) && !/\.ps1$/.test(f)));
+  } catch (_) {
+    return new Set();
+  }
+}
+const keptBefore = snapshotPackages(updTemp);
+function diffPackages(before, dir) {
+  return Array.from(snapshotPackages(dir)).filter((f) => !before.has(f));
+}
+
 // 必须先绑定假源端口，再拉起真实主进程：main.js 的 autoCheckForUpdate 跑在它自己的
 // app ready 回调里（注册顺序早于本脚本），上一版把 listen 放在本脚本回调内，
 // 导致清单请求发出时端口尚未就绪，弹窗必然不出现。
 server.listen(PORT, '127.0.0.1', () => {
   lines.push('  假更新源已监听 127.0.0.1:' + PORT + ' 场景=' + SCENARIO);
 });
+// v1.5.8 纠偏（r92）：更新源不再来自用户设置，假源只能用开发者调试环境变量注入，
+// 且必须在 require('../main.js') 之前设好，否则自动检查会去打真实 GitHub。
+process.env.UPDATE_SOURCE_URL = 'http://127.0.0.1:' + PORT + '/' + SCENARIO + '/version.json';
 require('../main.js');
 
 function findUpdateWindow() {
@@ -186,17 +207,23 @@ async function runAll() {
   // 不等结果态就读 DOM 会拿到空值（trunc 场景实测），属取证时序而非产品问题。
   const settled = await waitFor(async () => {
     const s = await win.webContents.executeJavaScript("(function(){var e=document.getElementById('statusText');return (e&&e.textContent)||'';})()");
-    return /发现新版本|已是最新|更新未完成|无法检查|未找到/.test(String(s)) ? String(s) : null;
+    return /发现新版本|已是最新|更新未完成|下载不完整|已准备好更新|无法检查|未找到/.test(String(s)) ? String(s) : null;
   }, 15000, 300);
   t('A 更新窗完成首屏检查并进入结果态', !!settled, settled || '仍停留在检查中');
 
   const view = await win.webContents.executeJavaScript(
-    "(function(){var g=function(i){var e=document.getElementById(i);return e?{text:e.textContent,hidden:e.hidden,disabled:e.disabled,cls:e.className}:null;};return {cur:g('currentVersion'),curVer:g('curVer'),latestVer:g('latestVer'),changelog:g('changelog'),pkgInfo:g('pkgInfo'),status:g('statusText'),err:g('errorBox'),updateBtn:g('updateBtn'),laterBtn:g('laterBtn'),boxHidden:(document.getElementById('updateBox')||{}).hidden};})()"
+    "(function(){var g=function(i){var e=document.getElementById(i);return e?{text:e.textContent,hidden:e.hidden,disabled:e.disabled,cls:e.className}:null;};var d=document.getElementById('logDetails');return {cur:g('currentVersion'),curVer:g('curVer'),latestVer:g('latestVer'),changelog:g('changelog'),summary:g('updateSummary'),logOpen:d?d.open:null,pkgInfo:g('pkgInfo'),status:g('statusText'),err:g('errorBox'),updateBtn:g('updateBtn'),laterBtn:g('laterBtn'),boxHidden:(document.getElementById('updateBox')||{}).hidden};})()"
   );
   const localVer = app.getVersion();
   t('B 当前版本按运行环境本地版本渲染 v' + localVer, !!(view.cur && String(view.cur.text).indexOf(localVer) >= 0), JSON.stringify(view.cur));
   t('B 最新版本渲染为 v' + LATEST, !!(view.latestVer && view.latestVer.text === 'v' + LATEST), JSON.stringify(view.latestVer));
-  t('B 更新日志完整渲染（首行与条数）', !!(view.changelog && view.changelog.text.indexOf('v' + LATEST + ' 更新窗自测') === 0 && view.changelog.text.split('\n').length >= 3), JSON.stringify((view.changelog || {}).text || '').slice(0, 80));
+  t('B 完整更新日志仍渲染（折叠区内，首行与条数）', !!(view.changelog && view.changelog.text.indexOf('v' + LATEST + ' 更新窗自测') === 0 && view.changelog.text.split('\n').length >= 3), JSON.stringify((view.changelog || {}).text || '').slice(0, 80));
+  // v1.5.8 纠偏（r83）：首屏只给「新版本号 + 简略更新内容」，完整日志默认收起
+  t('B 首屏简略更新内容已显示且非整段日志', !!(view.summary && view.summary.text && view.summary.text.length > 0
+    && view.summary.text.indexOf('\n') < 0 && view.summary.text.length <= 130
+    && view.summary.text !== view.changelog.text), JSON.stringify(view.summary || '').slice(0, 120));
+  t('B 简略内容不含版本号标题行', !!(view.summary && !/^v?\d+(\.\d+)/.test(String(view.summary.text).trim()) === true), JSON.stringify((view.summary || {}).text || ''));
+  t('B 完整更新日志默认折叠', view.logOpen === false, 'logOpen=' + view.logOpen);
   t('B 安装包信息含文件名与体积', !!(view.pkgInfo && view.pkgInfo.text.indexOf(PKG_NAME) >= 0 && /MB|KB|B/.test(view.pkgInfo.text)), JSON.stringify(view.pkgInfo));
   t('B 状态行为发现新版本提示', !!(view.status && view.status.text.indexOf('发现新版本') >= 0), JSON.stringify(view.status));
   t('B 更新区块已展开、错误框隐藏', view.boxHidden === false && !!(view.err && view.err.hidden === true), 'boxHidden=' + view.boxHidden + ' errHidden=' + (view.err && view.err.hidden));
@@ -214,17 +241,20 @@ async function runAll() {
   await win.webContents.executeJavaScript("document.getElementById('updateBtn').click()");
   const after = await waitFor(async () => {
     const v = await win.webContents.executeJavaScript(
-      "(function(){var s=document.getElementById('statusText');var e=document.getElementById('errorBox');var b=document.getElementById('updateBtn');return {status:s?s.textContent:'',statusCls:s?s.className:'',errHidden:e?e.hidden:true,errText:e?e.textContent:'',btnText:b?b.textContent:'',btnDisabled:b?b.disabled:true,btnHidden:b?b.hidden:true};})()"
+      "(function(){var s=document.getElementById('statusText');var e=document.getElementById('errorBox');var b=document.getElementById('updateBtn');var r=document.getElementById('retryBtn');var p=document.getElementById('progressWrap');return {status:s?s.textContent:'',statusCls:s?s.className:'',errHidden:e?e.hidden:true,errText:e?e.textContent:'',btnText:b?b.textContent:'',btnDisabled:b?b.disabled:true,btnHidden:b?b.hidden:true,retryVisible:r?r.hidden===false:false,progressVisible:p?p.hidden===false:false,progressText:(document.getElementById('progressText')||{}).textContent||''};})()"
     );
-    return v && v.status && v.status !== '正在复制并校验安装包…' && (v.errHidden === false || v.status.indexOf('准备安装') >= 0) ? v : null;
-  }, 40000, 400);
+    return v && v.status && !/^正在/.test(v.status) && (v.errHidden === false || v.status.indexOf('已准备好更新') >= 0) ? v : null;
+  }, 90000, 400);
 
   t('D 点击后立即进入下载状态并最终落到结果态', !!after, JSON.stringify(after));
   if (after) {
-    t('D 失败提示写在窗内（状态行「更新未完成，旧版继续运行」）', after.status.indexOf('更新未完成') >= 0, after.status);
+    t('D 失败提示写在窗内（状态行「下载不完整，旧版继续运行」）', after.status.indexOf('下载不完整') >= 0 && after.status.indexOf('旧版继续运行') >= 0, after.status);
     t('D 状态行带 error 样式（温和提示，不是弹窗）', /error/.test(after.statusCls), after.statusCls);
     t('D 窗内错误说明有具体原因', after.errHidden === false && String(after.errText).length > 0, JSON.stringify(after.errText));
+    t('D 下载阶段不弹退出提示、不关主程序（状态行无「关闭」类要求）', /关闭桌面悬浮歌词|需要退出/.test(after.status) === false, after.status);
+    t('D 提供【重试】按钮（校验失败可原地续传重试）', after.retryVisible === true, JSON.stringify({ retry: after.retryVisible, status: after.status }));
     t('D 按钮恢复为可再次点击的「立即更新」', after.btnText === '立即更新' && after.btnDisabled === false && after.btnHidden === false, JSON.stringify({ t: after.btnText, d: after.btnDisabled, h: after.btnHidden }));
+    t('D 失败后进度条收起', after.progressVisible === false, 'progressVisible=' + after.progressVisible + ' text=' + after.progressText);
   }
 
   const winCountAfter = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed()).length;
@@ -236,7 +266,16 @@ async function runAll() {
   t('F 主程序文件未被写入（大小与 mtime 不变）', exeStatAfter.size === exeStatBefore.size && exeStatAfter.mtimeMs === exeStatBefore.mtimeMs, exeStatBefore.size + '/' + exeStatAfter.size);
 
   const newTemp = fs.readdirSync(os.tmpdir()).filter((f) => !tempBefore.has(f) && /^dfl-/.test(f));
-  t('F 临时目录无残留半截安装包', newTemp.length === 0, newTemp.join(','));
+  t('F 未在系统临时目录顶层乱建 dfl-* 目录', newTemp.length === 0, newTemp.join(','));
+
+  const keptNew = diffPackages(keptBefore, updTemp);
+  t('F 校验失败不静默删临时件（保留件 ≤1 件，供【重试】复用）', keptNew.length <= 1, keptNew.join(',') || '本次未落保留件');
+  if (keptNew.length === 1) {
+    const kp = path.join(updTemp, keptNew[0]);
+    t('F 保留件可读且非零字节', fs.existsSync(kp) && fs.statSync(kp).size > 0, keptNew[0] + ' size=' + (fs.existsSync(kp) ? fs.statSync(kp).size : 'N/A'));
+  } else {
+    lines.push('  [INFO] 本场景新增保留件 ' + keptNew.length + ' 件（≤1 即符合 v1.5.8 保留口径）');
+  }
 
   const installDirUntouched = !fs.existsSync(path.join(path.dirname(process.execPath), '桌面悬浮歌词-9.9.9-setup.exe'));
   t('F 未把安装包复制或写入程序目录', installDirUntouched, path.dirname(process.execPath));

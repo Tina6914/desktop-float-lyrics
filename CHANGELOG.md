@@ -1,3 +1,30 @@
+## v1.5.8
+
+### 🆕 自动更新全套流程修正（本版只改更新链路与更新窗/设置窗，歌词、缓存、曲库、播放识别代码零改动）
+
+- **更新源固定为官方网络地址，用户侧不可配置**：`js/settings.js` 内置常量 `DEFAULT_UPDATE_SOURCE_URL = https://github.com/Tina6914/desktop-float-lyrics/releases/latest/download/version.json`（`releases/latest` 形式，发布新版无需改客户端代码）。`js/updater.js` 的 `resolveSource()` 只有一条生效链：`环境变量 UPDATE_SOURCE_URL` → `环境变量 UPDATE_SOURCE_DIR` → **内置官方网络源**，回执标记 `sourceFrom = 'debug' | 'default'`。两个环境变量仅开发者调试用，界面不暴露。
+- **删除「选本地文件夹作为更新源」这一整类能力（纠偏重点）**：真实用户机上并不存在开发者准备好的新版数据，此前 v1.5–v1.5.8 要求用户配置更新源地址、甚至挑选本地/局域网目录，逻辑上不成立。本版彻底移除该能力——设置页不再有更新源输入框、【浏览文件夹】、【恢复默认】与「高级测试功能」备注，只剩「自动检查更新」一个开关；更新窗去掉「在设置中修改…」入口，改只读显示「更新来源：官方服务器（GitHub Releases）」；主进程删除 `chooseUpdateSource()` 与 `update:choose-source` IPC，`preload.js` 删除 `chooseSource()` / `resetUpdateSource()`，`settings:update-config` 只接受 `{enabled}` 并回传 `configurable: false`。
+- **历史遗留的钉版地址一律失效（实际阻塞项）**：用户 `settings.json` 里此前手填过指向某个具体版本的清单地址（如 `…/releases/download/v1.5.7/version.json`），只要该值仍被读取，客户端就永远只看到 1.5.7。本版让 `js/settings.js` 的 `get()` 对 `updateSourceUrl` / `updateSourceDir` 恒返回 `''`、`set()` 拒绝写入（**只忽略，不回写、不清改用户文件**），`DEFAULTS` 中删除 `updateSourceUrl` 字段（配置项由 9 项降为 8 项），`normalizeUpdateSourceUrl()` 也只接受 `http/https` 并自动补 `version.json`。用户无需再手动改任何东西即可收到最新版提醒。
+- **更新弹窗只给「新版本号 + 简略更新内容」，不再塞整段更新日志**：清单新增可选字段 `summary`；缺失时由 `js/updater.js` 的 `pickSummary()` 从 `changelog` 自动提取首条有效正文（跳过 `## v1.5.8` 版本标题、`### 小节` 标题、纯版本号行，剥掉 Markdown 记号，限长 120 字并加省略号），全空时回退「修复若干问题并优化使用体验」，因此旧清单没有 `summary` 也不会出现空弹窗。`check()` 与 `checkRemote()` 两条路径都回传 `summary`；系统确认框正文改为「新版本 v×.×.×：<简略内容>」；更新窗首屏改为「本次更新」摘要卡（`#updateSummary`），完整更新日志移入 `<details>` 折叠区（默认收起，点「查看完整更新日志」展开），`update.css` 新增 `.summary-text` / `.log-details` / `.log-toggle` 样式。
+- **本地目录读取降为开发者调试通道，报错原因码仍保留**：`readManifest` 本地分支的六类原因码（`source-missing` / `source-not-dir` / `manifest-missing` / `manifest-permission` / `manifest-parse` / `manifest-invalid`）与远程分支的 `remote-dns` / `remote-refused` / `remote-timeout` / `remote-tls` / `remote-http-<状态码>` / `remote-redirect` / `manifest-too-large` 全部保留，但本地分支现在只能由环境变量 `UPDATE_SOURCE_DIR` 触发，普通用户不会遇到；这些细分提示也不再以「更新源暂时不可用」这类笼统文案出现。
+- **默认中间件不再写进程序目录**：`resolveSourceDir()` 原先在未打包/未配置时回落到「程序目录旁的 `update` 文件夹」，便携版会把清单缓存与半截安装包落进用户安装目录，属污染。本版改为返回系统临时目录下的 `desktop-float-lyrics-update-source`，且仅在调试目录源生效时使用。
+- **严格拆分「下载阶段」与「安装准备阶段」**（核心时序修复）：`update:apply` 只做后台下载 + 三重校验（文件完整 + 大小 + SHA-256），全程持续上报进度（更新窗新增进度条 `progressWrap/progressFill/progressText`），**期间绝不关闭主程序、绝不弹退出提示**，悬浮窗与全部功能照常可用；只有三项校验全部通过后，才由 `promptInstallCommit()` 弹出系统确认框「需要关闭桌面悬浮歌词才能完成更新」，正文只写「新版本 v×.×.×：<简略更新内容>」与校验结论、不再出现整段更新日志（按钮【立即重启升级】/【稍后再说】），用户确认后才由 `commitUpdate()` 拉起安装脚本并退出。安装版与便携版共用同一时序，便携版的文件替换同样延后到校验通过且用户确认之后。新增 IPC `update:commit` / `update:retry` / `update:state` / `update:open-settings`，更新窗重开时可凭 `update:state` 恢复到「已校验待确认」状态。
+- **下载稳定性与重试**：新增 `downloadPackage()`，触发停滞（`DOWNLOAD_STALL_MS` 20 s 无数据流）或文件大小不匹配时自动重试，最多 3 次（首次 + 3 次 = 至多 4 次尝试，重试间隔 1.5 s）；**SHA-256 校验失败不自动重试**，直接保留临时件交用户决定。重试全部失败后终止本次更新但**不静默删除半截包**：临时件按时间戳命名保留，更新窗出现【重试】按钮原地续传；`pruneKeptPackages()` 只保留最近 **1 件**失败包（开始新下载时清除更早的保留件），避免 `%TEMP%` 无限堆积。用户手动关闭 App（托盘退出 / ✕ 退出 / `before-quit`）时由 `abortActiveDownload()` 终止进行中的下载并清掉当次残件。
+- **失败文案三类可区分**：`describeDownloadFailure()` 将原因写成「网络停滞中断（连接中断）」/「文件大小校验不匹配」/「哈希校验失败」，回执同时带 `reason`、`attempts`、`keptPath`，便于定位是网络、清单还是包本身的问题。
+
+### 🔒 保留（v1.5.7 修复全部在位，业务代码零改动）
+
+`js/updater.js:95` `DOWNLOAD_STALL_MS = 20000`、`:99` `DOWNLOAD_TOTAL_MS = 30 * 60 * 1000` 原样保留（改名会破坏用户要求，常量名未动）；两处安装助手写盘仍为 `fs.writeFileSync(helperPath, '\uFEFF' + script, 'utf8')`，中文路径 `.ps1` 仍带 UTF-8 BOM；`MANIFEST_TIMEOUT_MS`、`DOWNLOAD_SPACE_MARGIN`、`MAX_REDIRECTS` 未改。`renderer/renderer.js`、`renderer/style.css`、`renderer/cache-edit.*`、`js/lyrics-cache.js`、`js/importer.js`、`js/pipeline.js`、`js/aligner.js`、`scripts/smtc-bridge.ps1` 的 `git diff --stat` **实测为空** → 歌词排版、主副音轨切换、缓存原子写、曲库导入与播放识别一行未动。
+
+### 🧪 自测与回归
+
+- **语法校验**：`node --check` 覆盖 `main.js`、`preload.js`、`js/*.js`、`renderer/*.js`、`scripts/*.js` 共 **30 个文件，0 失败**。
+- **新增专项** `scripts/verify-update-158.js`（对应 8 项验收清单 + 参数保留 + 业务文件零串改 + 本轮纠偏）**99 通过 / 0 失败 / 0 未验证**：V1 内置官方源与开箱可检查更新、V2 更新源不可配置（遗留 v1.5.7 钉版地址被忽略、DEFAULTS/preload/主进程无写源通道、设置页与更新窗均无编辑控件）、V3 目录源细分原因码、V4 下载阶段不退出（无 `app.quit` 调用路径、确认框仅在 `state==='verified'` 出现）、V5 停滞/大小不符自动重试与失败保留件 ≤1、V6 三类报错文案、V7 中文路径 BOM 与两个超时常量在位、V8 安装版/便携版两条提交链路、V9 用户手动关闭时中止下载、V10 更新窗与设置窗接线、**V11 本轮纠偏专项**（`pickSummary` 四种取值路径与限长、确认框不含 changelog、更新窗首屏摘要 + 日志默认折叠、两段助手脚本实测含 `Stop-Process` / `Test-FileLocked` / `exit 3`、只结束挂在安装目录内的 python 子进程、NSIS `/S` + `/D=` 顺序未变、默认目录源不再落程序目录、清单脚本支持 `--summary` 与 ASCII 资产前缀）。
+- **既有回归**：`verify-update-15` 按新口径改写后 **115 / 0**（原 84/1 的长期假红项「大小不符时半截文件已删除」随保留件新行为消失）、`verify-update` **30 / 0**（两条助手脚本断言按新形态重写）、`verify-update-ui-15` bad **29 / 0** 与 trunc **30 / 0**（真实 `main.js` 链路 + 进程内假源 + 截图取证，假源改由环境变量注入，并新增「首屏简略内容非整段日志」「完整日志默认折叠」三项）、`verify-role-15` **145 / 0**、`verify-close-14` **39 / 0**（含设置字段由 9 项降为 8 项的新口径）、`verify-layout` **13 / 0**、`verify-ui-113` **10 / 0**、`verify-cache-flow` **36 / 0 / 1**（E5 实机拖动进度条仍为唯一未验证项，与历史基线一致）。全部用例的 userData、临时件与日志本次统一落 `测试文件夹\cases`、`测试文件夹\logs`（通过 `TEMP`/`TMP` 注入，未改脚本内部路径）。
+- **真实用户目录零改动取证**：按任务开始时建立的逐行基线（81 个文件 / 270,987,880 字节）复验，本轮结束前逐文件比对**大小与 mtime 全部未变、无新增无缺失**，该目录全程只读。
+- **未验证项**（如实标注）：安装版与便携版在真实 GitHub 资产上的端到端升级（含中文安装目录一次成功、旧实例未关闭时仍能升级）需在**打包产物**上由用户实机验收，源码实例无法覆盖 NSIS 落地；本轮未执行任何安装，也未改动真实用户目录。
+- **目录事实纠正（作废旧表述）**：真实用户目录为 `D:\desktop-float-lyrics`，其 `桌面悬浮歌词.exe` 实测 FileVersion **1.4.0**；此前多轮报告引用的 `D:\虚拟C盘\desktop-float-lyrics`（1.5.6）本轮实测**已不存在**，相关「已升级到 1.5.6/1.5.7」结论一律作废。另经只读解包取证，**1.4.0 包内 `js/updater.js` 没有任何远程能力**（`checkRemote` / `readManifestRemote` / `fetchText` / `stageRemote` 计数均为 0，`main.js` 无 `showMessageBox`），因此该用户必须先**手动运行一次新版安装包**，此后自动更新链路才会持续生效。
+
 ## v1.5.7
 
 ### 🔧 更新器补丁（本版只改 `js/updater.js` 两处，渲染层与歌词业务逻辑零改动）

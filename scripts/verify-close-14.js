@@ -115,9 +115,12 @@ t(
 t('D 设置窗口三件套在打包 files 覆盖内', (pkg.build.files || []).includes('renderer/**/*') && ['settings.html', 'settings.css', 'settings.js'].every((f) => fs.existsSync(path.join(ROOT, 'renderer', f))));
 const { DEFAULTS } = require('../js/settings');
 t(
-  'D 既有设置字段全部保留，仅新增一个字段',
-  ['autoPipeline', 'whisperModel', 'libraryPath', 'separateVocals', 'lyricsSimilarityThreshold', 'announceUnknownLibrary', 'closeWindowAction'].every((k) => Object.prototype.hasOwnProperty.call(DEFAULTS, k)) &&
-    Object.keys(DEFAULTS).length === 9,
+  // v1.5.8 纠偏（r92）：更新源不再是配置项，DEFAULTS 已删除 updateSourceUrl —— 既有 7 项全部保留，
+  // 更新侧只剩「自动检查更新」一个开关字段，合计 8 项
+  'D 既有设置字段全部保留，更新侧只剩自动检查开关',
+  ['autoPipeline', 'whisperModel', 'libraryPath', 'separateVocals', 'lyricsSimilarityThreshold', 'announceUnknownLibrary', 'closeWindowAction', 'updateCheckEnabled'].every((k) => Object.prototype.hasOwnProperty.call(DEFAULTS, k)) &&
+    Object.keys(DEFAULTS).length === 8 &&
+    !Object.prototype.hasOwnProperty.call(DEFAULTS, 'updateSourceUrl'),
   Object.keys(DEFAULTS).join(',')
 );
 
@@ -138,11 +141,12 @@ app.whenReady().then(async () => {
   flush();
 
   /* ---------------- A. 设置窗口与真实 IPC ---------------- */
-  // 窗口参数必须与生产一致（main.js:736-746 为 frame:false 无边框），
+  // 窗口参数必须与生产一致（main.js 设置窗口为 frame:false 无边框），
   // 否则内容区被系统边框吃掉 63px，视口/裁切类断言会得到假红。
+  // v1.5.8：生产窗口高度 424 → 470（更新源区新增浏览/恢复默认按钮与小字备注）
   const win = new BrowserWindow({
     width: 460,
-    height: 424,
+    height: 470,
     show: false,
     frame: false,
     transparent: false,

@@ -21,13 +21,15 @@ function sha(p) {
 const manifest = JSON.parse(fs.readFileSync(path.join(distDir, 'version.json'), 'utf8'));
 
 function makeUpdater(version, portable) {
+  // v1.5.8 纠偏（r92）：本地目录源改由调试环境变量注入（settings.updateSourceDir 已被忽略）
+  process.env.UPDATE_SOURCE_DIR = distDir;
   return new Updater({
     app: {
       getVersion: () => version,
       isPackaged: true,
       getPath: (n) => (n === 'exe' ? path.join(distDir, 'win-unpacked', '桌面悬浮歌词.exe') : tempRoot),
     },
-    settings: { get: (k) => (k === 'updateSourceDir' ? distDir : undefined), save() {} },
+    settings: { get: () => undefined, save() {} },
     logger: { log() {}, error() {}, warn() {} },
     tempRoot,
     portableExecutableFile: portable ? path.join(tempRoot, 'old-portable.exe') : null,

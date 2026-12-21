@@ -7,6 +7,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
+/**
+ * v1.5.8：内置写死的官方默认更新源。
+ * 用 `releases/latest` 形式，GitHub 会自动重定向到最新发布版的同名资产，
+ * 因此以后发新版无需改客户端代码，普通用户开箱即可检查更新。
+ */
+const DEFAULT_UPDATE_SOURCE_URL =
+  'https://github.com/Tina6914/desktop-float-lyrics/releases/latest/download/version.json';
+
 const DEFAULTS = {
   autoPipeline: true,
   whisperModel: 'small',
@@ -16,10 +24,12 @@ const DEFAULTS = {
   announceUnknownLibrary: false,
   // v1.4：关闭窗口行为。tray=最小化到托盘（默认，保持原有逻辑），exitApp=完全退出程序
   closeWindowAction: 'tray',
-  // v1.5：自动更新检测。updateCheckEnabled=启动时是否检查更新（默认开启）；
-  // updateSourceUrl=更新源地址（指向 version.json 的 http/https 地址，空串表示未配置，不检查）
+  // v1.5：自动更新检测。updateCheckEnabled=启动时是否检查更新（默认开启）。
+  // v1.5.8 纠偏（用户裁定 r92）：**取消更新源配置能力** —— 新版本统一从内置官方网络地址
+  // （DEFAULT_UPDATE_SOURCE_URL，GitHub Releases）拉取 version.json 并下载安装包，
+  // 用户不再需要、也不允许指定任何地址或本地文件夹；旧配置遗留的 updateSourceUrl /
+  // updateSourceDir 读取时一律忽略（见 SettingsStore.get），避免把客户端钉在历史版本清单上。
   updateCheckEnabled: true,
-  updateSourceUrl: '',
 };
 
 // v1.4：合法取值白名单，其余一律回退默认值
@@ -42,15 +52,33 @@ function normalizeUpdateCheckEnabled(value) {
   return true;
 }
 
+/** 是否为 http/https 开头的远程地址 */
+function isRemoteSource(value) {
+  const raw = String(value == null ? '' : value).trim();
+  return raw.startsWith('http://') || raw.startsWith('https://');
+}
+
 /**
- * v1.5：归一化「更新源地址」。
- * 仅接受 http/https 绝对地址；以目录结尾时自动补 version.json；
- * 空值或非法值一律回退空串（视为未配置，检查流程直接静默跳过），不抛错、不影响现有用户。
+ * v1.5.8 纠偏（r92）：是否为开发者调试用的本地更新源目录（仅环境变量 UPDATE_SOURCE_DIR 传入）。
+ * 面向真实用户的界面与配置里已不存在任何本地目录入口。
+ */
+function looksLikeLocalPath(value) {
+  const raw = String(value == null ? '' : value).trim();
+  if (!raw) return false;
+  if (/^[a-zA-Z]:[\\/]/.test(raw)) return true;
+  if (raw.startsWith('\\\\')) return true;
+  if (raw.startsWith('/')) return true;
+  return /[\\/]/.test(raw);
+}
+
+/**
+ * v1.5.8 纠偏（r92）：更新源固定为网络地址，本函数只用于规范化「远程清单地址」
+ * （内置官方源与环境变量 UPDATE_SOURCE_URL 调试通道共用）：
+ * 以 http:// 或 https:// 开头时补全 version.json 文件名；其余（含一切本地路径写法）返回空串。
  */
 function normalizeUpdateSourceUrl(value) {
   const raw = String(value == null ? '' : value).trim();
-  if (!raw) return '';
-  if (!raw.startsWith('http://') && !raw.startsWith('https://')) return '';
+  if (!raw || !isRemoteSource(raw)) return '';
   let url;
   try {
     url = new URL(raw);
@@ -99,21 +127,25 @@ class SettingsStore {
     if (key === 'closeWindowAction') {
       return normalizeCloseWindowAction(this.data[key]);
     }
-    // v1.5：更新检查相关字段同样读取时归一化
+    // v1.5：更新检查开关读取时归一化
     if (key === 'updateCheckEnabled') {
       return normalizeUpdateCheckEnabled(this.data[key]);
     }
-    if (key === 'updateSourceUrl') {
-      return normalizeUpdateSourceUrl(this.data[key]);
+    // v1.5.8 纠偏（r93）：更新源不再可配置。历史版本写进用户配置文件的
+    // updateSourceUrl / updateSourceDir（本机实测现值为 v1.5.7 清单地址）一律按空值忽略，
+    // 使客户端固定走内置官方源；此处只忽略、不回写用户配置文件，不改动用户其它数据。
+    if (key === 'updateSourceUrl' || key === 'updateSourceDir') {
+      return '';
     }
     return this.data[key];
   }
 
   set(key, value) {
     let next = value;
+    // v1.5.8 纠偏（r92）：更新源已从可写配置中移除，写入请求直接忽略（不落盘、不改用户文件）
+    if (key === 'updateSourceUrl' || key === 'updateSourceDir') return '';
     if (key === 'closeWindowAction') next = normalizeCloseWindowAction(value);
     else if (key === 'updateCheckEnabled') next = normalizeUpdateCheckEnabled(value);
-    else if (key === 'updateSourceUrl') next = normalizeUpdateSourceUrl(value);
     this.data[key] = next;
     this.save();
     return next;
@@ -132,6 +164,10 @@ module.exports = {
   SettingsStore,
   DEFAULTS,
   CLOSE_ACTIONS,
+  // v1.5.8：内置官方默认更新源与远程源识别
+  DEFAULT_UPDATE_SOURCE_URL,
+  isRemoteSource,
+  looksLikeLocalPath,
   normalizeCloseWindowAction,
   normalizeUpdateCheckEnabled,
   normalizeUpdateSourceUrl,

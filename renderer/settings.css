@@ -245,3 +245,11 @@ body {
   background: rgba(255, 255, 255, 0.06);
   color: rgba(255, 255, 255, 0.7);
 }
+
+/* v1.5.8：更新源高级功能小字备注 */
+.desc.note {
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: rgba(255, 214, 140, 0.82);
+}

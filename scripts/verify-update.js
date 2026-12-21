@@ -121,6 +121,9 @@ function clearSource() {
 }
 
 function makeUpdater(version, opts = {}) {
+  // v1.5.8 纠偏（r92）：resolveSource / resolveSourceDir 不再读 settings.updateSourceDir，
+  // 本地目录源只能通过开发者调试环境变量注入；逐个用例重设，保证仍指向本用例的假源目录
+  process.env.UPDATE_SOURCE_DIR = opts.sourceDir || sourceDir;
   return new Updater({
     app: makeApp(version, opts),
     settings: makeSettings(opts.sourceDir || sourceDir),
@@ -340,29 +343,42 @@ check('setupPath 指向不存在文件 → missing-file', () => {
   assert.strictEqual(staged.reason, 'missing-file');
 });
 
-/* ---------- 10. 清单缺失 / 非法 / 字段缺失 / 源不可达 ---------- */
+/* ---------- 10. 清单缺失 / 非法 / 字段缺失 / 源异常（v1.5.8 拆细原因码） ---------- */
 console.log('\n[清单异常]');
-check('源目录无 version.json → missing-manifest', () => {
+check('源目录无 version.json → manifest-missing', () => {
   clearSource();
   const r = makeUpdater('1.1.0').check();
   assert.strictEqual(r.ok, false);
-  assert.strictEqual(r.reason, 'missing-manifest');
+  assert.strictEqual(r.reason, 'manifest-missing');
+  assert.ok(String(r.message).indexOf('未找到 version.json') >= 0, r.message);
 });
-check('version.json 非法 JSON → invalid-manifest', () => {
+check('更新源文件夹不存在 → source-missing（与清单缺失区分开）', () => {
+  const r = makeUpdater('1.1.0', { sourceDir: path.join(root, 'no-such-dir-42') }).check();
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.reason, 'source-missing');
+  assert.ok(String(r.message).indexOf('不存在') >= 0, r.message);
+});
+check('更新源路径是文件 → source-not-dir', () => {
+  const aFile = path.join(root, 'a-file.txt');
+  fs.writeFileSync(aFile, 'x', 'utf8');
+  const r = makeUpdater('1.1.0', { sourceDir: aFile }).check();
+  assert.strictEqual(r.reason, 'source-not-dir');
+});
+check('version.json 非法 JSON → manifest-parse', () => {
   clearSource();
   fs.writeFileSync(path.join(sourceDir, 'version.json'), '{ not json', 'utf8');
   const r = makeUpdater('1.1.0').check();
-  assert.strictEqual(r.reason, 'invalid-manifest');
+  assert.strictEqual(r.reason, 'manifest-parse');
 });
-check('缺少 sha256 字段 → invalid-manifest', () => {
+check('缺少 sha256 字段 → manifest-invalid', () => {
   clearSource();
   const m = writeManifest({ fileSize: 1 });
   delete m.sha256;
   fs.writeFileSync(path.join(sourceDir, 'version.json'), JSON.stringify(m), 'utf8');
   const r = makeUpdater('1.1.0').check();
-  assert.strictEqual(r.reason, 'invalid-manifest');
+  assert.strictEqual(r.reason, 'manifest-invalid');
 });
-check('源目录不可达（readFile 抛 EACCES）→ unreachable', () => {
+check('version.json 读取权限不足 → manifest-permission（不再笼统 unreachable）', () => {
   const updater = makeUpdater('1.1.0', {
     readFile: () => {
       const e = new Error('permission denied');
@@ -372,7 +388,8 @@ check('源目录不可达（readFile 抛 EACCES）→ unreachable', () => {
   });
   const r = updater.check();
   assert.strictEqual(r.ok, false);
-  assert.strictEqual(r.reason, 'unreachable');
+  assert.strictEqual(r.reason, 'manifest-permission');
+  assert.ok(String(r.message).indexOf('权限') >= 0, r.message);
 });
 
 /* ---------- 11. 安装失败后旧版仍可启动（原程序文件不被触碰） ---------- */
@@ -452,7 +469,12 @@ check('installer 助手脚本包含安装包路径、安装目录、目标 exe',
   });
   assert.strictEqual(res.ok, true);
   const script = fs.readFileSync(res.helperPath, 'utf8');
-  assert.match(script, /Wait-Process -Id 12345/);
+  // v1.5.8 纠偏（r85）：不再只 Wait-Process 放行，改为 PID 入变量 → 等待 → 强制结束 → 轮询解锁后才安装
+  assert.match(script, /\$mainPid = 12345/);
+  assert.match(script, /Wait-Process -Id \$mainPid -Timeout 15/);
+  assert.match(script, /Stop-Process -Id \$mainPid -Force/);
+  assert.match(script, /function Test-FileLocked/);
+  assert.match(script, /exit 3/);
   assert.ok(script.includes('staged-setup.exe'));
   assert.ok(script.includes('桌面悬浮歌词.exe'));
   assert.strictEqual(captured.length, 1);
@@ -464,10 +486,15 @@ check('portable 助手脚本等待退出后覆盖原 portable exe 再启动', ()
   const res = updater.commitPortable({ tempPath: path.join(tempRoot, 'new-portable.exe'), originalExe: original, pid: 999 });
   assert.strictEqual(res.ok, true);
   const script = fs.readFileSync(res.helperPath, 'utf8');
-  assert.match(script, /Wait-Process -Id 999/);
+  // v1.5.8 纠偏（r85/r86）：便携版同样先结束旧实例并等待解锁；替换失败重启旧版、保留临时件、写日志
+  assert.match(script, /\$mainPid = 999/);
+  assert.match(script, /Stop-Process -Name \$exeName -Force/);
+  assert.match(script, /function Test-FileLocked/);
   assert.ok(script.includes('Copy-Item'));
   assert.ok(script.includes(original));
   assert.match(script, /-Force/);
+  assert.ok(script.includes('portable copy fail'));
+  assert.ok(script.includes('Start-Process -FilePath $original; exit 2'));
 });
 
 /* ---------- 14. 用户数据不被修改 ---------- */

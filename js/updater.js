@@ -1,18 +1,23 @@
 'use strict';
 
 /**
- * 本地 / 局域网简易更新（v1.2）
+ * 更新源与升级链路（v1.5.8 重写时序与稳定性）
  *
  * 设计原则（严格约束）：
- * 1. 只从「更新源目录」读取 version.json 与安装包，不搭建外网服务器。
+ * 1. 更新源**固定为官方网络地址**（DEFAULT_UPDATE_SOURCE_URL，GitHub Releases），用户侧不可配置：
+ *    旧配置遗留的 updateSourceUrl / updateSourceDir 一律忽略，避免客户端被钉在历史版本清单上；
+ *    仅保留开发者调试用的环境变量通道（UPDATE_SOURCE_URL 远程清单 / UPDATE_SOURCE_DIR 本地目录）。
  * 2. 只复制 / 下载安装包到系统临时目录，绝不在发布目录里直接运行安装包。
- * 3. 复制后重新计算 SHA-256 与 version.json 对比，不一致即终止，旧版继续运行。
- * 4. 任何异常（文件缺失 / 目录不可达 / 哈希错误 / 磁盘空间不足 / 取消 / 安装失败）
- *    都不得强行替换程序，必须保留旧版正常运行。
- * 5. 更新只替换程序文件，绝不读取 / 修改 / 删除 / 清空 / 迁移 userData 下的
+ * 3. 下载阶段与安装准备阶段严格分离：下载期间不关闭主程序、不弹退出提示；
+ *    必须「文件完整 + 大小校验 + SHA-256 校验」全部通过，并经用户弹窗确认后，
+ *    才退出程序并拉起安装 / 替换脚本（安装版与便携版同一时序）。
+ * 4. 停滞与大小不符自动重试（最多 3 次）；校验失败保留临时件（仅保留最近 1 件）供用户手动重试。
+ * 5. 任何失败（源不可达 / 目录或清单缺失 / 权限不足 / 中断 / 大小或哈希不符 / 空间不足 /
+ *    用户取消）都不得强行替换程序，旧版继续正常运行。
+ * 6. 更新只替换程序文件，绝不读取 / 修改 / 删除 / 清空 / 迁移 userData 下的
  *    lyrics-cache、settings.json、models、日志等用户数据。
  *
- * 说明：为便于用临时目录做单元测试，构造函数支持注入文件系统相关实现。
+ * 说明：为便于用临时目录做单元测试，构造函数支持注入文件系统与网络相关实现。
  */
 
 const fs = require('node:fs');
@@ -22,6 +27,8 @@ const crypto = require('node:crypto');
 const https = require('node:https');
 const http = require('node:http');
 const { URL } = require('node:url');
+// v1.5.8：内置官方更新源（固定网络源）、远程地址与调试目录判定统一取自 settings 模块，避免两处硬分叉
+const { DEFAULT_UPDATE_SOURCE_URL, isRemoteSource, looksLikeLocalPath } = require('./settings');
 
 /** 版本号解析：允许前缀 v/V，忽略非数字段 */
 function parseVersion(value) {
@@ -84,13 +91,18 @@ const REQUIRED_FIELDS = ['version', 'changelog', 'setupPath', 'fileSize', 'sha25
 
 const MANIFEST_TIMEOUT_MS = 8000;
 const MANIFEST_MAX_BYTES = 1024 * 1024;
+// v1.5.8：停滞超时与总超时沿用 v1.5.7 取值，一字未动（用户明确要求保留）
 const DOWNLOAD_STALL_MS = 20000;
 // v1.5.7：总超时 10 分钟 → 30 分钟。实测本机到 GitHub 资产均速约 0.04 MB/s，
 // 78 MB 量级的安装包在 10 分钟内必然 stall-free 但总时长耗尽（stageRemote 返回 timeout）。
-// 停滞超时保持 20 秒不变：无数据仍按原策略立即失败并清理半截文件。
+// 停滞超时保持 20 秒不变：无数据仍按原策略立即失败，v1.5.8 起改为保留临时件并自动重试。
 const DOWNLOAD_TOTAL_MS = 30 * 60 * 1000;
 const DOWNLOAD_SPACE_MARGIN = 64 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
+/* v1.5.8 新增：停滞 / 大小不符自动重试，失败件只保留最近 1 件 */
+const DOWNLOAD_MAX_RETRIES = 3;
+const DOWNLOAD_RETRY_DELAY_MS = 1500;
+const KEEP_FAILED_PACKAGES = 1;
 
 /** 给网络类失败打上有界的原因码，调用方据此静默处理 */
 function makeError(code, message) {
@@ -103,6 +115,85 @@ function makeError(code, message) {
 function isHttpUrl(value) {
   const s = String(value == null ? '' : value).trim();
   return s.startsWith('http://') || s.startsWith('https://');
+}
+
+/**
+ * v1.5.8：把网络与 IO 错误映射为可定位的细分原因码（不再笼统「更新源暂时不可用」）。
+ * 只读 err.code / err.message，不做任何猜测性包装。
+ */
+function classifyFetchError(err) {
+  const code = err && err.code ? String(err.code) : '';
+  const text = err && err.message ? String(err.message) : '';
+  if (code === 'timeout' || code === 'ETIMEDOUT') return { reason: 'remote-timeout', message: '连接更新源超时，请稍后重试' };
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    return { reason: 'remote-dns', message: '无法解析更新源域名（' + code + '），请检查网络或 DNS 设置' };
+  }
+  if (code === 'ECONNREFUSED') return { reason: 'remote-refused', message: '更新源拒绝连接，请确认服务是否在运行' };
+  if (code === 'ECONNRESET' || code === 'ECONNABORTED') {
+    return { reason: 'remote-aborted', message: '与更新源的连接被中断，请检查网络后重试' };
+  }
+  if (code === 'CERT_HAS_EXPIRED' || code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' || code === 'DEPTH_ZERO_SELF_SIGNED_CERT') {
+    return { reason: 'remote-tls', message: '更新源证书校验失败（' + code + '），已终止' };
+  }
+  if (/^http-\d+$/.test(code)) {
+    const status = code.slice(5);
+    return {
+      reason: 'remote-http-' + status,
+      message: status === '404' ? '更新源上找不到 version.json（HTTP 404）' : '更新源返回 HTTP ' + status,
+    };
+  }
+  if (code === 'too-many-redirects' || code === 'bad-redirect') return { reason: 'remote-redirect', message: '更新源重定向异常，已终止' };
+  if (code === 'too-large') return { reason: 'manifest-too-large', message: 'version.json 内容过大，已终止' };
+  return { reason: 'remote-network', message: '无法连接更新源：' + (text || code || '未知网络错误') };
+}
+
+/** 安装包临时件的命名前缀（用于保留件计数与清理） */
+const PACKAGE_PREFIXES = ['dfl-installer-', 'dfl-portable-'];
+
+/** 定时等待（重试用） */
+function delay(ms) {
+  const wait = Number(ms) > 0 ? Number(ms) : 0;
+  return new Promise((resolve) => setTimeout(resolve, wait));
+}
+
+/** 从临时件名里取毫秒时间戳，取不到退回 mtime */
+function packageStamp(root, name) {
+  const m = /-(\d{13})/.exec(String(name || ''));
+  if (m) return Number(m[1]);
+  try {
+    return Math.floor(fs.statSync(path.join(root, name)).mtimeMs);
+  } catch (_) {
+    return 0;
+  }
+}
+
+/**
+ * v1.5.8：把下载失败原因码翻成三类可定位文案（用户明确要求区分）：
+ * 网络停滞中断 / 文件大小校验不匹配 / 哈希校验失败。
+ */
+function describeDownloadFailure(code, err, expectedSize, attempts) {
+  const retried = attempts > 1 ? '，已自动重试 ' + (attempts - 1) + ' 次' : '';
+  if (code === 'stalled') {
+    return '网络停滞中断：连续 ' + Math.round(DOWNLOAD_STALL_MS / 1000) + ' 秒无数据流' + retried;
+  }
+  if (code === 'timeout') {
+    return '下载超时：累计耗时超过 ' + Math.round(DOWNLOAD_TOTAL_MS / 60000) + ' 分钟上限' + retried;
+  }
+  if (code === 'size-mismatch') {
+    const got = err && Number.isFinite(Number(err.bytes)) ? Number(err.bytes) : 0;
+    return '文件大小校验不匹配：更新清单声明 ' + expectedSize + ' 字节，实际收到 ' + got + ' 字节' + retried;
+  }
+  if (code === 'hash-mismatch') {
+    return '哈希校验失败：下载完成但 SHA-256 与更新清单不一致，文件可能已损坏';
+  }
+  if (/^http-\d+$/.test(String(code))) {
+    return '下载安装包失败：服务器返回 ' + String(code).slice(5).toUpperCase();
+  }
+  if (code === 'ENOSPC') return '临时目录可用空间不足，无法下载安装包';
+  if (code === 'EACCES' || code === 'EPERM') return '没有权限写入临时目录';
+  if (code === 'EBUSY') return '临时文件被占用，无法写入安装包';
+  const detail = err && err.message ? String(err.message) : '未知网络错误';
+  return '下载安装包失败：' + detail + retried;
 }
 
 /** 清单地址所在目录（去掉末段文件名），用于拼接清单里的相对安装包路径 */
@@ -166,25 +257,40 @@ class Updater {
   }
 
   /**
-   * 更新源目录优先级：环境变量 UPDATE_SOURCE_DIR > settings.updateSourceDir > 默认目录
+   * v1.5.8 纠偏（r92/r93）：解析当前生效的更新源。真实用户侧**不可配置**，固定内置官方网络源；
+   * 仅开发者可用环境变量覆盖：UPDATE_SOURCE_URL（远程清单）> UPDATE_SOURCE_DIR（本地目录）。
+   * 历史配置里遗留的 updateSourceUrl / updateSourceDir 不再参与取值。
+   * @returns {{kind:'remote'|'local', url:string, dir:string, from:'debug'|'default'}}
+   */
+  resolveSource() {
+    const envUrl = String(process.env.UPDATE_SOURCE_URL || '').trim();
+    if (isRemoteSource(envUrl)) {
+      return { kind: 'remote', url: envUrl, dir: '', from: 'debug' };
+    }
+
+    const envDir = String(process.env.UPDATE_SOURCE_DIR || '').trim();
+    if (looksLikeLocalPath(envDir)) {
+      return { kind: 'local', url: '', dir: envDir, from: 'debug' };
+    }
+
+    // 真实用户路径：内置官方网络源，普通用户零配置、也没有任何修改入口
+    return { kind: 'remote', url: DEFAULT_UPDATE_SOURCE_URL, dir: '', from: 'default' };
+  }
+
+  /** 内置官方默认更新源（界面「恢复默认」与回退逻辑共用同一常量） */
+  getDefaultSourceUrl() {
+    return DEFAULT_UPDATE_SOURCE_URL;
+  }
+
+  /**
+   * 本地更新源目录：**仅开发者调试通道** UPDATE_SOURCE_DIR 生效（用户侧已无本地源能力）。
+   * v1.5.8 纠偏（M6）：不再回落「程序目录旁的 update 文件夹」——便携版装在用户目录时会在其内
+   * 建 update 子目录并落半截安装包，属于污染真实用户目录；未指定调试通道时返回系统临时目录。
    */
   resolveSourceDir() {
-    const fromEnv = process.env.UPDATE_SOURCE_DIR;
-    if (fromEnv && String(fromEnv).trim()) return String(fromEnv).trim();
-
-    if (this.settings) {
-      const configured = this.settings.get('updateSourceDir');
-      if (configured && String(configured).trim()) return String(configured).trim();
-    }
-
-    try {
-      if (this.app.isPackaged) {
-        return path.join(path.dirname(this.app.getPath('exe')), 'update');
-      }
-    } catch (_) {
-      /* ignore */
-    }
-    return path.join(__dirname, '..', 'update');
+    const envDir = String(process.env.UPDATE_SOURCE_DIR || '').trim();
+    if (envDir) return envDir;
+    return path.join(os.tmpdir(), 'desktop-float-lyrics-update-source');
   }
 
   /** 将清单里的相对路径按源目录解析为绝对路径 */
@@ -195,38 +301,61 @@ class Updater {
     return path.join(sourceDir, raw);
   }
 
-  /** 读取并校验 version.json */
+  /**
+   * 读取并校验本地更新源的 version.json。
+   * v1.5.8：按用户要求拆细为四类可定位原因，不再统一返回「更新源目录不可访问」——
+   * source-missing（目录不存在）/ source-not-dir（路径不是目录）/ manifest-missing（目录内无 version.json）
+   * / manifest-permission（读取权限不足）/ manifest-parse（JSON 解析失败）/ manifest-invalid（结构或必填字段非法）
+   */
   readManifest(sourceDir) {
     const dir = sourceDir || this.resolveSourceDir();
     const manifestPath = path.join(dir, 'version.json');
+
+    // 先判目录本身，才能把「目录不存在」和「目录里没有清单」区分开
+    try {
+      const st = fs.statSync(dir);
+      if (!st.isDirectory()) {
+        return { ok: false, reason: 'source-not-dir', message: '更新源路径不是文件夹：' + dir };
+      }
+    } catch (err) {
+      const cls = classifyError(err);
+      if (cls === 'permission') {
+        return { ok: false, reason: 'manifest-permission', message: '没有权限访问更新源文件夹：' + dir };
+      }
+      return { ok: false, reason: 'source-missing', message: '更新源文件夹不存在或已移动：' + dir };
+    }
+
     let raw;
     try {
       raw = this._readFile(manifestPath);
     } catch (err) {
       const cls = classifyError(err);
       if (cls === 'missing-file') {
-        return { ok: false, reason: 'missing-manifest', message: '更新源目录未找到 version.json' };
+        return { ok: false, reason: 'manifest-missing', message: '更新源文件夹内未找到 version.json：' + manifestPath };
       }
-      return { ok: false, reason: 'unreachable', message: '更新源目录不可访问：' + (err && (err.message || err.code)) };
+      if (cls === 'permission') {
+        return { ok: false, reason: 'manifest-permission', message: '没有权限读取 version.json，请检查文件权限：' + manifestPath };
+      }
+      return { ok: false, reason: 'source-unreachable', message: '读取 version.json 失败：' + ((err && (err.message || err.code)) || '未知错误') };
     }
 
     let manifest;
     try {
       manifest = JSON.parse(String(raw).replace(/^\uFEFF/, ''));
     } catch (_) {
-      return { ok: false, reason: 'invalid-manifest', message: 'version.json 不是合法的 JSON' };
+      return { ok: false, reason: 'manifest-parse', message: 'version.json 不是合法的 JSON，无法解析：' + manifestPath };
     }
     if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
-      return { ok: false, reason: 'invalid-manifest', message: 'version.json 结构非法' };
+      return { ok: false, reason: 'manifest-invalid', message: 'version.json 结构非法（应为对象）' };
     }
     for (const key of REQUIRED_FIELDS) {
       if (manifest[key] === undefined || manifest[key] === null || manifest[key] === '') {
-        return { ok: false, reason: 'invalid-manifest', message: `version.json 缺少必填字段：${key}` };
+        return { ok: false, reason: 'manifest-invalid', message: `version.json 缺少必填字段：${key}` };
       }
     }
     const size = Number(manifest.fileSize);
     if (!Number.isFinite(size) || size < 0) {
-      return { ok: false, reason: 'invalid-manifest', message: 'version.json 的 fileSize 非法' };
+      return { ok: false, reason: 'manifest-invalid', message: 'version.json 的 fileSize 非法' };
     }
     return { ok: true, dir, manifest };
   }
@@ -236,11 +365,11 @@ class Updater {
    * @returns {ok, hasUpdate, currentVersion, latestVersion, mode, sourceDir, changelog, ...}
    *          或 {ok:false, reason, message, currentVersion, mode, sourceDir}
    */
-  check() {
-    const sourceDir = this.resolveSourceDir();
+  check(sourceDirArg) {
+    const sourceDir = String(sourceDirArg || '').trim() || this.resolveSourceDir();
     const currentVersion = this.getCurrentVersion();
     const mode = this.getMode();
-    const base = { currentVersion, mode, sourceDir, sourceKind: 'local' };
+    const base = { currentVersion, mode, sourceDir, sourceKind: 'local', sourceFrom: this.resolveSource().from };
 
     const result = this.readManifest(sourceDir);
     if (!result.ok) {
@@ -256,6 +385,7 @@ class Updater {
 
     const info = Object.assign({ ok: true, hasUpdate }, base, {
       latestVersion,
+      summary: pickSummary(manifest),
       changelog: String(manifest.changelog || ''),
       setupPath: String(manifest.setupPath || ''),
       fileSize: Number(manifest.fileSize),
@@ -370,14 +500,18 @@ class Updater {
     }
   }
 
-  /** 读取「更新源地址」：未配置或非法返回空串 */
+  /**
+   * v1.5.8：读取生效的远程清单地址。
+   * 配置为本地目录时返回空串（走目录源逻辑）；未配置 / 值非法时回退内置官方默认源。
+   */
   resolveManifestUrl() {
-    if (!this.settings || typeof this.settings.get !== 'function') return '';
-    try {
-      return String(this.settings.get('updateSourceUrl') || '').trim();
-    } catch (_) {
-      return '';
-    }
+    const src = this.resolveSource();
+    return src.kind === 'remote' ? src.url : '';
+  }
+
+  /** 当前更新源是否仍在用内置默认值（界面据此提示「未修改」） */
+  isUsingDefaultSource() {
+    return this.resolveSource().from === 'default';
   }
 
   /** 拉取文本：跟随有限次重定向、带超时与体积上限，失败即 reject（不外泄给用户） */
@@ -454,7 +588,9 @@ class Updater {
 
   /**
    * 流式下载文件到 destPath，边写边算 SHA-256。
-   * 超时 / 停滞 / HTTP 非 200 / 超出清单声明大小：一律删除半截文件并 reject，绝不留给调用方安装。
+   * v1.5.8：HTTP 非 200 / 停滞 / 总超时 / 超出或不足清单声明大小时，**默认保留半截文件**
+   * （opts.keepPartial === false 或 opts.abortBox.aborted 时才删除），并把已下字节数带进错误对象，
+   * 供调用方给出「网络停滞中断 / 文件大小校验不匹配」两类可定位文案。
    */
   downloadFile(url, destPath, options) {
     if (this._downloadFile) return this._downloadFile(url, destPath, options);
@@ -463,6 +599,7 @@ class Updater {
     const stallMs = Number(opts.stallMs) > 0 ? Number(opts.stallMs) : DOWNLOAD_STALL_MS;
     const totalMs = Number(opts.totalTimeoutMs) > 0 ? Number(opts.totalTimeoutMs) : DOWNLOAD_TOTAL_MS;
     const startLeft = Number.isFinite(Number(opts.redirects)) && Number(opts.redirects) >= 0 ? Number(opts.redirects) : MAX_REDIRECTS;
+    const keepPartial = opts.keepPartial !== false;
     return new Promise((resolve, reject) => {
       const hash = crypto.createHash('sha256');
       let settled = false;
@@ -478,6 +615,9 @@ class Updater {
       };
       const dropPartial = () => {
         try { if (out) out.destroy(); } catch (_) { /* ignore */ }
+      };
+      // 取消（用户关闭 App）不留残件；校验类失败按用户要求保留，供【重试】复用与定位
+      const discardFile = () => {
         try { fs.rmSync(destPath, { force: true }); } catch (_) { /* ignore */ }
       };
       const fail = (err) => {
@@ -486,12 +626,25 @@ class Updater {
         clearTimers();
         try { if (req) req.destroy(); } catch (_) { /* ignore */ }
         dropPartial();
+        const aborted = !!(opts.abortBox && opts.abortBox.aborted);
+        if (!keepPartial || aborted) discardFile();
+        // 只在文件确实落盘时才回传保留件路径（HTTP 非 200 等场景根本没建过文件）
+        else if (fs.existsSync(destPath)) err.keptPath = destPath;
+        err.bytes = bytes;
+        err.expectedSize = expectedSize;
         reject(err);
       };
       const kickStall = () => {
         if (stallTimer) clearTimeout(stallTimer);
         stallTimer = setTimeout(() => fail(makeError('stalled', '下载长时间无数据')), stallMs);
       };
+      if (opts.abortBox && typeof opts.abortBox === 'object') {
+        opts.abortBox.abort = () => {
+          if (settled) return;
+          opts.abortBox.aborted = true;
+          fail(makeError('aborted', '下载已取消'));
+        };
+      }
 
       const go = (target, left) => {
         let mod;
@@ -574,35 +727,39 @@ class Updater {
     });
   }
 
-  /** 从远程地址拉取并校验 version.json；任何网络与格式问题都归一为失败结果（不抛出） */
+  /** 从远程地址拉取并校验 version.json；任何网络与格式问题都归一为可定位的失败结果（不抛出） */
   readManifestRemote(manifestUrl) {
     const url = String(manifestUrl || '').trim();
     if (!isHttpUrl(url)) {
-      return Promise.resolve({ ok: false, reason: 'no-source-url', message: '未配置更新源地址' });
+      return Promise.resolve({ ok: false, reason: 'no-source-url', message: '更新源地址不是合法的 http/https 地址' });
     }
     return this.fetchText(url)
       .then((raw) => {
         let manifest;
         try {
-          manifest = JSON.parse(String(raw).replace(/^﻿/, ''));
+          manifest = JSON.parse(String(raw).replace(/^\uFEFF/, ''));
         } catch (_) {
-          return { ok: false, reason: 'invalid-manifest', message: 'version.json 不是合法的 JSON' };
+          return { ok: false, reason: 'manifest-parse', message: '远程 version.json 不是合法的 JSON，无法解析' };
         }
         if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
-          return { ok: false, reason: 'invalid-manifest', message: 'version.json 结构非法' };
+          return { ok: false, reason: 'manifest-invalid', message: '远程 version.json 结构非法（应为对象）' };
         }
         for (const key of REQUIRED_FIELDS) {
           if (manifest[key] === undefined || manifest[key] === null || manifest[key] === '') {
-            return { ok: false, reason: 'invalid-manifest', message: 'version.json 缺少必填字段：' + key };
+            return { ok: false, reason: 'manifest-invalid', message: 'version.json 缺少必填字段：' + key };
           }
         }
         const size = Number(manifest.fileSize);
         if (!Number.isFinite(size) || size < 0) {
-          return { ok: false, reason: 'invalid-manifest', message: 'version.json 的 fileSize 非法' };
+          return { ok: false, reason: 'manifest-invalid', message: 'version.json 的 fileSize 非法' };
         }
         return { ok: true, manifest, url };
       })
-      .catch(() => ({ ok: false, reason: 'remote-unreachable', message: '更新源暂时不可用' }));
+      .catch((err) => {
+        // v1.5.8：细分远程失败原因（DNS / 连接被拒 / 超时 / HTTP 状态码 / 证书 / 体积超限）
+        const cls = classifyFetchError(err);
+        return { ok: false, reason: cls.reason, message: cls.message };
+      });
   }
 
   /** 检查远程更新源（只读，不下载） */
@@ -618,6 +775,7 @@ class Updater {
       const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
       const info = Object.assign({ ok: true, hasUpdate }, base, {
         latestVersion,
+        summary: pickSummary(manifest),
         changelog: String(manifest.changelog || ''),
         setupPath: String(manifest.setupPath || ''),
         fileSize: Number(manifest.fileSize),
@@ -633,11 +791,14 @@ class Updater {
     });
   }
 
-  /** 统一检查入口：配置了更新源地址走远程，未配置则完全沿用原有本地 / 局域网目录源逻辑 */
+  /**
+   * 统一检查入口：按「生效更新源」分派远程清单或本地目录清单。
+   * v1.5.8：未配置任何更新源时不再回退到本地目录，而是用内置官方默认源，保证开箱即可检查更新。
+   */
   checkAuto() {
-    const url = this.resolveManifestUrl();
-    if (url) return this.checkRemote(url);
-    return Promise.resolve(this.check());
+    const src = this.resolveSource();
+    if (src.kind === 'remote') return this.checkRemote(src.url);
+    return Promise.resolve(this.check(src.dir));
   }
 
   /** 下载前磁盘空间预检；取不到统计信息时跳过，不阻断正常流程 */
@@ -659,11 +820,109 @@ class Updater {
   }
 
   /**
-   * 从远程地址下载安装包到系统临时目录并复算大小 + SHA-256。
-   * 失败（地址不可用 / 中断 / 大小或哈希不一致 / 空间不足）一律删除半截文件并返回失败结果，
-   * 调用方据此终止更新：旧版继续运行，绝不替换正在使用的程序文件。
+   * v1.5.8：清理 tempRoot 内的历史保留件，只保留最近 KEEP_FAILED_PACKAGES 件安装包临时件。
+   * 开始新下载前调用，既满足「校验失败保留临时文件」，又不会让临时目录无限膨胀。
+   * 助手脚本 .ps1 不在清理范围（命名同样带 dfl- 前缀，按扩展名排除）。
    */
-  stageRemote(manifest, manifestUrl, kind, onProgress) {
+  pruneKeptPackages() {
+    let names;
+    try {
+      names = fs.readdirSync(this.tempRoot);
+    } catch (_) {
+      return [];
+    }
+    const pkgs = names.filter((n) => {
+      if (/\.ps1$/i.test(n)) return false;
+      return PACKAGE_PREFIXES.some((p) => n.indexOf(p) === 0);
+    });
+    if (pkgs.length <= KEEP_FAILED_PACKAGES) return [];
+    const sorted = pkgs.slice().sort((a, b) => packageStamp(this.tempRoot, b) - packageStamp(this.tempRoot, a));
+    const removed = [];
+    for (const name of sorted.slice(KEEP_FAILED_PACKAGES)) {
+      try {
+        fs.rmSync(path.join(this.tempRoot, name), { force: true });
+        removed.push(name);
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * v1.5.8：带自动重试的下载安装包。
+   * 自动重试只针对「停滞」与「文件大小不匹配」（用户裁定的两类），最多 maxRetries 次；
+   * 每次尝试换新临时件名，避免复用脏件；用户取消（opts.abortBox.abort()）立即终止且不保留残件。
+   */
+  downloadPackage(url, kind, fileName, expectedSize, onProgress, opts) {
+    const o = opts || {};
+    const maxRetries = Number.isFinite(Number(o.maxRetries)) && Number(o.maxRetries) >= 0 ? Number(o.maxRetries) : DOWNLOAD_MAX_RETRIES;
+    const base = Date.now();
+    let attempt = 0;
+
+    const once = () => {
+      const destPath = path.join(this.tempRoot, `dfl-${kind}-${base + attempt}-${fileName}`);
+      return this.downloadFile(url, destPath, {
+        expectedSize: Number.isFinite(expectedSize) && expectedSize > 0 ? expectedSize : 0,
+        stallMs: o.stallMs,
+        totalTimeoutMs: o.totalTimeoutMs,
+        keepPartial: true,
+        abortBox: o.abortBox,
+        onProgress:
+          typeof onProgress === 'function'
+            ? (loaded) => {
+                try {
+                  onProgress({ loaded, total: Number.isFinite(expectedSize) ? expectedSize : 0, fileName, attempt, maxRetries });
+                } catch (_) {
+                  /* ignore */
+                }
+              }
+            : null,
+      })
+        .then((res) => ({ ok: true, res, destPath, attempt }))
+        .catch((err) => ({ ok: false, err, destPath, attempt }));
+    };
+
+    const runNext = () =>
+      once().then((r) => {
+        if (r.ok) return r;
+        const code = r.err && r.err.code ? String(r.err.code) : 'network';
+        if (code === 'aborted') return r;
+        const retryable = code === 'stalled' || code === 'size-mismatch';
+        if (retryable && attempt < maxRetries) {
+          // 重试前删掉本次尝试的残件，确保最终只保留「最后一次失败」那一个文件
+          this.safeRemove(r.destPath);
+          attempt += 1;
+          if (typeof onProgress === 'function') {
+            try {
+              onProgress({
+                stage: 'retry',
+                attempt,
+                maxRetries,
+                reason: code,
+                loaded: 0,
+                total: Number.isFinite(expectedSize) ? expectedSize : 0,
+                fileName,
+              });
+            } catch (_) {
+              /* ignore */
+            }
+          }
+          return delay(DOWNLOAD_RETRY_DELAY_MS).then(runNext);
+        }
+        return r;
+      });
+
+    return runNext();
+  }
+
+  /**
+   * 从远程地址下载安装包到系统临时目录并复算大小 + SHA-256（v1.5.8 时序：本方法只负责下载阶段）。
+   * 失败（地址不可用 / 停滞 / 大小或哈希不一致 / 空间不足）一律返回失败结果并保留临时件，
+   * 调用方据此给出细分文案与【重试】入口；任何情况下都不在此处替换正在使用的程序文件。
+   */
+  stageRemote(manifest, manifestUrl, kind, onProgress, options) {
+    const o = options || {};
     const isPortable = kind === 'portable';
     const expectedSize = isPortable
       ? (Number(manifest.portableSize) > 0 ? Number(manifest.portableSize) : Number(manifest.fileSize))
@@ -683,39 +942,68 @@ class Updater {
     } catch (_) {
       /* ignore */
     }
-    const destPath = path.join(this.tempRoot, `dfl-${kind}-${Date.now()}-${fileName}`);
 
     return Promise.resolve()
       .then(() => {
         this._ensureDir(this.tempRoot);
+        // 只保留最近 1 件失败包：开始新下载前清掉此前留下的件
+        this.pruneKeptPackages();
         this.assertFreeSpace(expectedSize);
       })
       .then(() =>
-        this.downloadFile(url, destPath, {
-          expectedSize: Number.isFinite(expectedSize) && expectedSize > 0 ? expectedSize : 0,
-          onProgress:
-            typeof onProgress === 'function'
-              ? (loaded) => {
-                  try {
-                    onProgress({ loaded, total: Number.isFinite(expectedSize) ? expectedSize : 0, fileName });
-                  } catch (_) {
-                    /* ignore */
-                  }
-                }
-              : null,
+        this.downloadPackage(url, kind, fileName, expectedSize, onProgress, {
+          maxRetries: o.maxRetries,
+          stallMs: o.stallMs,
+          totalTimeoutMs: o.totalTimeoutMs,
+          abortBox: o.abortBox,
         })
       )
-      .then((res) => {
-        if (expectedSha && String(res.sha256).toLowerCase() !== expectedSha.toLowerCase()) {
-          this.safeRemove(destPath);
-          return { ok: false, reason: 'hash-mismatch', message: '安装包校验失败（SHA-256 不一致），已终止更新' };
+      .then((r) => {
+        const attempts = r.attempt + 1;
+        if (!r.ok) {
+          const code = r.err && r.err.code ? String(r.err.code) : 'network';
+          if (code === 'aborted') {
+            return { ok: false, reason: 'aborted', message: '下载已取消', attempts, keptPath: '' };
+          }
+          return {
+            ok: false,
+            reason: code,
+            message: describeDownloadFailure(code, r.err, expectedSize, attempts),
+            attempts,
+            // 校验失败不静默删除：把保留件路径回给调用方与界面
+            keptPath: (r.err && r.err.keptPath) || (code === 'stalled' || code === 'size-mismatch' ? r.destPath : ''),
+            fileName,
+            url,
+          };
         }
-        return { ok: true, tempPath: destPath, size: res.size, fileName, url };
+        const res = r.res;
+        // 完整下载 + 大小校验已在 downloadFile 内收口，这里做第三重校验：SHA-256
+        if (expectedSha && String(res.sha256).toLowerCase() !== expectedSha.toLowerCase()) {
+          return {
+            ok: false,
+            reason: 'hash-mismatch',
+            message: describeDownloadFailure('hash-mismatch', res, expectedSize, attempts),
+            attempts,
+            keptPath: r.destPath,
+            shaExpected: expectedSha,
+            shaActual: String(res.sha256),
+            fileName,
+            url,
+          };
+        }
+        return { ok: true, tempPath: r.destPath, size: res.size, sha256: String(res.sha256), attempts, fileName, url };
       })
       .catch((err) => {
-        this.safeRemove(destPath);
-        const code = err && err.code ? String(err.code) : 'network';
-        return { ok: false, reason: code, message: '安装包下载未完成，已终止更新' };
+        const code = err && err.code ? String(err.code) : 'io';
+        return {
+          ok: false,
+          reason: code,
+          message: describeDownloadFailure(code, err, expectedSize, 1),
+          attempts: 1,
+          keptPath: (err && err.keptPath) || '',
+          fileName,
+          url,
+        };
       });
   }
 
@@ -735,11 +1023,19 @@ class Updater {
     const { tempPath, installDir, exeName, pid } = opts;
     const helperPath = path.join(this.tempRoot, `dfl-install-${Date.now()}.ps1`);
     const targetExe = path.join(installDir, exeName);
+    const logPath = path.join(this.tempRoot, 'dfl-update.log');
     const script = [
       "$ErrorActionPreference = 'SilentlyContinue'",
-      `try { Wait-Process -Id ${Number(pid) || 0} -Timeout 30 } catch {}`,
-      `Start-Process -FilePath ${psQuote(tempPath)} -ArgumentList '/S', ${psQuote('/D=' + installDir)} -Wait`,
-      `Start-Process -FilePath ${psQuote(targetExe)}`,
+      `$target = ${psQuote(targetExe)}`,
+      `$installDir = ${psQuote(installDir)}`,
+      `$mainPid = ${Number(pid) || 0}`,
+      `$log = ${psQuote(logPath)}`,
+      // v1.5.8 纠偏（r85）：旧实例没关干净 → NSIS 覆盖安装被文件占用中止（用户实测「无法更新」）
+      ...buildUnlockBlock('$target', '$log'),
+      `Add-Content -LiteralPath $log -Value "$([datetime]::Now) installer begin exitWaiting" -Encoding UTF8`,
+      `$proc = Start-Process -FilePath ${psQuote(tempPath)} -ArgumentList '/S', ${psQuote('/D=' + installDir)} -Wait -PassThru`,
+      `if ($proc -and $proc.ExitCode -ne 0) { Add-Content -LiteralPath $log -Value "$([datetime]::Now) installer exit=$($proc.ExitCode)" -Encoding UTF8 }`,
+      `Start-Process -FilePath $target`,
       '',
     ].join('\r\n');
     // v1.5.7：补 UTF-8 BOM。Windows PowerShell 5.1 对无 BOM 的 .ps1 按系统 ANSI（GBK）解码，
@@ -757,12 +1053,19 @@ class Updater {
   commitPortable(opts) {
     const { tempPath, originalExe, pid } = opts;
     const helperPath = path.join(this.tempRoot, `dfl-portable-${Date.now()}.ps1`);
+    const logPath = path.join(this.tempRoot, 'dfl-update.log');
     const script = [
       "$ErrorActionPreference = 'SilentlyContinue'",
-      `try { Wait-Process -Id ${Number(pid) || 0} -Timeout 30 } catch {}`,
-      `try { Copy-Item -LiteralPath ${psQuote(tempPath)} -Destination ${psQuote(originalExe)} -Force -ErrorAction Stop } catch { exit 2 }`,
-      `Start-Process -FilePath ${psQuote(originalExe)}`,
-      `Remove-Item -LiteralPath ${psQuote(tempPath)} -Force -ErrorAction SilentlyContinue`,
+      `$original = ${psQuote(originalExe)}`,
+      `$staged = ${psQuote(tempPath)}`,
+      `$installDir = Split-Path -Parent $original`,
+      `$mainPid = ${Number(pid) || 0}`,
+      `$log = ${psQuote(logPath)}`,
+      // v1.5.8 纠偏（r85）：便携版同样先结束旧实例并等待 exe 解锁，替换失败时重启旧版不清临时件
+      ...buildUnlockBlock('$original', '$log'),
+      `try { Copy-Item -LiteralPath $staged -Destination $original -Force -ErrorAction Stop; Add-Content -LiteralPath $log -Value "$([datetime]::Now) portable copy ok" -Encoding UTF8 } catch { Add-Content -LiteralPath $log -Value "$([datetime]::Now) portable copy fail: $($_.Exception.Message)" -Encoding UTF8; Start-Process -FilePath $original; exit 2 }`,
+      `Start-Process -FilePath $original`,
+      `Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue`,
       '',
     ].join('\r\n');
     // v1.5.7：补 UTF-8 BOM。Windows PowerShell 5.1 对无 BOM 的 .ps1 按系统 ANSI（GBK）解码，
@@ -789,6 +1092,76 @@ function psQuote(value) {
   return "'" + String(value == null ? '' : value).replace(/'/g, "''") + "'";
 }
 
+/**
+ * v1.5.8 纠偏（r85）：助手脚本的「结束旧实例 + 等待文件解锁」公共片段。
+ *
+ * 现场缺陷：用户在旧版本仍在运行时点升级，NSIS 静默安装与便携版 Copy-Item 都会因
+ * exe / app.asar 被占用而中止，表现为「未关闭旧版本而无法更新」。原脚本只有
+ * `Wait-Process -Timeout 30`（被动等待，主进程异常退出或子进程残留时直接超时放行）。
+ *
+ * 现逻辑：等待本进程 → 按 PID 与按 exe 名强制结束 → 结束仍挂着安装目录文件的 python
+ * 识别子进程 → 轮询目标 exe 是否可写（最多 12 秒）→ 仍占用则写日志并 exit 3（旧版继续可用）。
+ * 前置条件：调用方脚本里已定义 $mainPid / $installDir / $log，并把本进程 PID 传入。
+ *
+ * @param {string} targetVar 目标 exe 的 PowerShell 变量表达式（如 '$target'）
+ * @param {string} logVar    日志路径的 PowerShell 变量表达式（如 '$log'）
+ * @returns {string[]} 逐行脚本片段
+ */
+function buildUnlockBlock(targetVar, logVar) {
+  return [
+    'function Test-FileLocked($p) {',
+    "  try { $s = [System.IO.File]::Open($p, 'Open', 'ReadWrite', 'None'); $s.Close(); $s.Dispose(); return $false } catch { return $true }",
+    '}',
+    'if ($mainPid -gt 0) {',
+    '  try { Wait-Process -Id $mainPid -Timeout 15 } catch {}',
+    '  try { Stop-Process -Id $mainPid -Force -ErrorAction SilentlyContinue } catch {}',
+    '}',
+    '$exeName = [System.IO.Path]::GetFileNameWithoutExtension(' + targetVar + ')',
+    'if ($exeName) { try { Stop-Process -Name $exeName -Force -ErrorAction SilentlyContinue } catch {} }',
+    // 识别流水线残留的 python 子进程：仅结束命令行落在安装目录内的，避免误杀用户其它 python
+    'try {',
+    '  Get-CimInstance Win32_Process -Filter "Name=\'python.exe\' OR Name=\'python3.exe\'" | ForEach-Object {',
+    '    if ($_.CommandLine -and $installDir -and $_.CommandLine -like ("*" + $installDir + "*")) {',
+    '      Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue',
+    '    }',
+    '  }',
+    '} catch {}',
+    '$unlocked = $false',
+    'for ($i = 0; $i -lt 24; $i++) {',
+    '  if (-not (Test-FileLocked ' + targetVar + ')) { $unlocked = $true; break }',
+    '  Start-Sleep -Milliseconds 500',
+    '}',
+    'if (-not $unlocked) {',
+    '  Add-Content -LiteralPath ' + logVar + ' -Value "$([datetime]::Now) still locked: ' + targetVar + '" -Encoding UTF8',
+    '  exit 3',
+    '}',
+  ];
+}
+
+/**
+ * v1.5.8 纠偏（r83/r84）：提取**简略更新内容**供弹窗展示——弹窗只给「新版本号 + 一句话说明」，
+ * 不再把整段更新日志塞进弹窗。取值顺序：清单 summary 字段 > changelog 首条有效正文
+ * （跳过 `## v1.5.8` 版本标题与 `### 小节` 标题、剥掉 Markdown 记号）> 兜底文案。
+ * 旧清单没有 summary 也能拿到内容，不会出现空弹窗；限长避免撑破 580×480 的更新窗。
+ */
+function pickSummary(manifest) {
+  const direct = String((manifest && manifest.summary) || '').trim();
+  if (direct) return direct.slice(0, 200);
+
+  const lines = String((manifest && manifest.changelog) || '').split(/\r?\n/);
+  for (const line of lines) {
+    const head = line.trim();
+    if (!head) continue;
+    if (/^#{1,6}\s/.test(head)) continue; // 版本标题与小节标题都不当作更新内容
+    // 纯版本号开头的标题行（如「v1.5.8 更新窗自测」）同样不作为简略内容，与清单生成端口径一致
+    if (/^v?\d+(\.\d+){1,3}(\s|$|[:：】、，,])/.test(head)) continue;
+    const text = head.replace(/^[-*•]\s*/, '').replace(/\*\*/g, '').replace(/`/g, '').trim();
+    if (!text) continue;
+    return text.length > 120 ? text.slice(0, 120) + '…' : text;
+  }
+  return '修复若干问题并优化使用体验';
+}
+
 module.exports = {
   Updater,
   compareVersions,
@@ -799,4 +1172,14 @@ module.exports = {
   isHttpUrl,
   manifestBaseUrl,
   resolvePackageUrl,
+  pickSummary,
+  // v1.5.8：内置官方默认源、下载常量与失败文案（供设置页与自测用例复用）
+  DEFAULT_UPDATE_SOURCE_URL,
+  DOWNLOAD_MAX_RETRIES,
+  DOWNLOAD_RETRY_DELAY_MS,
+  KEEP_FAILED_PACKAGES,
+  DOWNLOAD_STALL_MS,
+  DOWNLOAD_TOTAL_MS,
+  describeDownloadFailure,
+  classifyFetchError,
 };

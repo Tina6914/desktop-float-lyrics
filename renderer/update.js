@@ -1,12 +1,28 @@
 'use strict';
 
+/**
+ * 更新窗（v1.5.8：下载阶段与安装准备阶段分离）
+ *
+ * 时序：检查 → 点「立即更新」进入下载阶段（窗内持续上报进度，主程序不退出、不弹退出提示）
+ *       → 「文件完整 + 大小 + SHA-256」三重校验通过 → 主进程弹「需要关闭桌面悬浮歌词」确认框
+ *       → 用户确认后才退出并拉起安装 / 替换脚本。
+ * 失败：按「网络停滞中断 / 文件大小校验不匹配 / 哈希校验失败」给出细分文案，
+ *       保留临时件并在窗内提供【重试下载】，旧版继续运行。
+ */
+
 const els = {
   closeBtn: document.getElementById('closeBtn'),
   currentVersion: document.getElementById('currentVersion'),
   modeBadge: document.getElementById('modeBadge'),
   sourcePath: document.getElementById('sourcePath'),
-  chooseSourceBtn: document.getElementById('chooseSourceBtn'),
+  sourceBadge: document.getElementById('sourceBadge'),
+  // v1.5.8 纠偏（r92）：chooseSourceBtn 已随「更新源可配置」能力移除
+  updateSummary: document.getElementById('updateSummary'),
+  logDetails: document.getElementById('logDetails'),
   statusText: document.getElementById('statusText'),
+  progressWrap: document.getElementById('progressWrap'),
+  progressFill: document.getElementById('progressFill'),
+  progressText: document.getElementById('progressText'),
   updateBox: document.getElementById('updateBox'),
   curVer: document.getElementById('curVer'),
   latestVer: document.getElementById('latestVer'),
@@ -14,6 +30,7 @@ const els = {
   pkgInfo: document.getElementById('pkgInfo'),
   errorBox: document.getElementById('errorBox'),
   recheckBtn: document.getElementById('recheckBtn'),
+  retryBtn: document.getElementById('retryBtn'),
   laterBtn: document.getElementById('laterBtn'),
   updateBtn: document.getElementById('updateBtn'),
 };
@@ -38,7 +55,6 @@ function hideError() {
 function setBusy(value) {
   busy = value;
   els.recheckBtn.disabled = value;
-  els.chooseSourceBtn.disabled = value;
   if (!value) els.updateBtn.disabled = false;
 }
 
@@ -54,23 +70,63 @@ function baseName(p) {
   return String(p || '').split(/[\\/]/).pop();
 }
 
+/* ---------------- 下载进度（v1.5.8） ---------------- */
+
+function showProgress() {
+  els.progressWrap.hidden = false;
+}
+
+function hideProgress() {
+  els.progressWrap.hidden = true;
+  if (els.progressFill) els.progressFill.style.width = '0%';
+}
+
+function renderProgress(s) {
+  const total = Number(s.total) > 0 ? Number(s.total) : 0;
+  const loaded = Number(s.loaded) > 0 ? Number(s.loaded) : 0;
+  const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+  showProgress();
+  els.progressFill.style.width = percent + '%';
+  const attempt = Number(s.attempt) || 0;
+  const retryNote = attempt > 0 ? `（第 ${attempt} 次重试）` : '';
+  els.progressText.textContent = total
+    ? `${percent}% · ${formatSize(loaded)} / ${formatSize(total)}${retryNote}`
+    : `已下载 ${formatSize(loaded)}${retryNote}`;
+}
+
+/* ---------------- 生效更新源展示（v1.5.8） ---------------- */
+
 function renderSourceMeta(res) {
   if (!res) return;
   if (res.currentVersion) els.currentVersion.textContent = 'v' + res.currentVersion;
-  if (res.sourceDir) {
-    els.sourcePath.textContent = res.sourceDir;
-    els.sourcePath.title = res.sourceDir;
-  }
   if (res.mode) {
     els.modeBadge.hidden = false;
     els.modeBadge.textContent = res.mode === 'portable' ? '便携版' : '安装版';
+  }
+  // v1.5.8 纠偏（r92）：用户侧只有一条网络更新链路，这里只展示来源，不提供修改入口。
+  // sourceFrom==='debug' 仅出现在开发者用环境变量注入时，此时如实标出调试来源。
+  const isDebug = res.sourceFrom === 'debug';
+  const shown = isDebug
+    ? res.sourceKind === 'remote'
+      ? res.sourceUrl || ''
+      : res.sourceDir || ''
+    : res.sourceUrl || '官方服务器（GitHub Releases）';
+  if (shown) {
+    els.sourcePath.textContent = shown;
+    els.sourcePath.title = shown;
+  }
+  if (els.sourceBadge) {
+    els.sourceBadge.hidden = false;
+    els.sourceBadge.textContent = isDebug ? '开发者调试源' : '官方服务器';
   }
 }
 
 function resetActions() {
   els.updateBox.hidden = true;
   els.updateBtn.hidden = true;
+  els.retryBtn.hidden = true;
   els.laterBtn.hidden = true;
+  hideProgress();
 }
 
 function renderResult(res) {
@@ -79,7 +135,8 @@ function renderResult(res) {
 
   if (!res || !res.ok) {
     setStatus('检查更新失败', 'error');
-    showError((res && res.message) || '无法读取更新信息，请确认更新源目录可用');
+    // v1.5.8：本地源与远程源的失败原因已拆细，直接展示主进程给到的具体说明
+    showError((res && res.message) || '无法读取更新信息，请确认更新源地址或本地文件夹可用');
     els.laterBtn.hidden = false;
     return;
   }
@@ -95,19 +152,87 @@ function renderResult(res) {
   els.updateBox.hidden = false;
   els.curVer.textContent = 'v' + res.currentVersion;
   els.latestVer.textContent = 'v' + res.latestVersion;
+  // v1.5.8 纠偏（r83）：首屏显示简略更新内容（一句话），完整更新日志收在折叠区里
+  els.updateSummary.textContent = res.summary || '修复若干问题并优化使用体验';
   els.changelog.textContent = res.changelog || '（无更新日志）';
+  if (els.logDetails) els.logDetails.open = false;
 
   if (res.mode === 'portable') {
     const name = baseName(res.portablePath) || baseName(res.setupPath);
     const size = res.portableSize != null ? formatSize(res.portableSize) : '';
-    els.pkgInfo.textContent = `新版便携版文件：${name}${size ? '（' + size + '）' : ''}，更新时将替换当前 portable exe`;
+    els.pkgInfo.textContent = `新版便携版文件：${name}${size ? '（' + size + '）' : ''}，校验通过并确认关闭后才替换当前 portable exe`;
   } else {
     els.pkgInfo.textContent = `安装包：${baseName(res.setupPath)}（${formatSize(res.fileSize)}）`;
   }
 
   setStatus('发现新版本，是否立即更新？', 'has-update');
   els.updateBtn.hidden = false;
+  els.updateBtn.textContent = '立即更新';
   els.laterBtn.hidden = false;
+}
+
+/* ---------------- 下载 / 安装准备两阶段界面状态 ---------------- */
+
+function enterDownloading(s) {
+  setBusy(true);
+  hideError();
+  showProgress();
+  if (s) renderProgress(s);
+  els.updateBtn.hidden = false;
+  els.updateBtn.disabled = true;
+  els.updateBtn.textContent = '下载中…';
+  els.retryBtn.hidden = true;
+  setStatus('正在后台下载安装包，可继续使用软件（未关闭程序）', 'has-update');
+}
+
+function enterRetrying(s) {
+  showProgress();
+  if (s) renderProgress(s);
+  const reason =
+    s && s.reason === 'size-mismatch'
+      ? '文件大小校验不匹配'
+      : s && s.reason === 'stalled'
+      ? '网络停滞中断'
+      : '下载中断';
+  const nth = s ? Number(s.attempt) || 0 : 0;
+  const max = s ? Number(s.maxRetries) || 3 : 3;
+  setStatus(`${reason}，正在自动重试（第 ${nth}/${max} 次）…`, 'has-update');
+}
+
+function enterVerified(res) {
+  setBusy(false);
+  hideProgress();
+  els.updateBtn.hidden = false;
+  els.updateBtn.disabled = false;
+  els.updateBtn.textContent = '立即升级';
+  els.retryBtn.hidden = true;
+  els.laterBtn.hidden = false;
+  const size = res && res.size ? formatSize(res.size) : '';
+  setStatus('校验通过，等待确认关闭程序升级', 'has-update');
+  showError('安装包已下载并完成大小与 SHA-256 校验' + (size ? '（' + size + '）' : '') + '。确认关闭桌面悬浮歌词后即可安装；歌词缓存与曲库配置不会丢失。');
+  els.errorBox.hidden = true;
+}
+
+function enterFailed(res) {
+  setBusy(false);
+  hideProgress();
+  els.updateBtn.hidden = false;
+  els.updateBtn.disabled = false;
+  els.updateBtn.textContent = '立即更新';
+  els.retryBtn.hidden = false;
+  els.laterBtn.hidden = false;
+  setStatus('下载不完整，旧版继续运行', 'error');
+  const kept = res && res.keptPath ? '\n保留的临时包：' + baseName(res.keptPath) : '';
+  showError(((res && res.message) || '下载安装包失败，旧版继续运行') + kept);
+}
+
+function enterPreparing() {
+  setBusy(true);
+  hideProgress();
+  els.retryBtn.hidden = true;
+  els.laterBtn.hidden = true;
+  els.updateBtn.hidden = true;
+  setStatus('正在关闭程序并安装新版本…', 'preparing');
 }
 
 async function loadSource() {
@@ -121,7 +246,6 @@ async function loadSource() {
 }
 
 async function runCheck() {
-  if (busy) return;
   if (!window.lyricsAPI || !window.lyricsAPI.update || typeof window.lyricsAPI.update.check !== 'function') {
     setStatus('更新接口不可用', 'error');
     showError('更新接口未就绪，请重启程序后重试');
@@ -142,69 +266,123 @@ async function runCheck() {
   renderResult(res);
 }
 
-async function onUpdate() {
+/** 下载阶段：调 apply / retry，进度由 update:status 事件持续驱动 */
+async function runDownloadPhase(apiMethod, apiArgs) {
   if (busy) return;
-  if (!window.lyricsAPI || !window.lyricsAPI.update || typeof window.lyricsAPI.update.apply !== 'function') {
+  const api = window.lyricsAPI && window.lyricsAPI.update;
+  if (!api || typeof api[apiMethod] !== 'function') {
     showError('更新接口未就绪');
     return;
   }
-  setBusy(true);
-  hideError();
-  setStatus('正在复制并校验安装包…');
-  els.updateBtn.disabled = true;
-  els.updateBtn.textContent = '处理中…';
-
+  enterDownloading(null);
   let res;
   try {
-    res = await window.lyricsAPI.update.apply();
+    res = apiArgs === undefined ? await api[apiMethod]() : await api[apiMethod](apiArgs);
   } catch (err) {
     res = { ok: false, reason: 'error', message: err && err.message ? err.message : String(err) };
   }
 
-  if (!res || !res.ok) {
-    setBusy(false);
-    els.updateBtn.disabled = false;
-    els.updateBtn.textContent = '立即更新';
-    setStatus('更新未完成，旧版继续运行', 'error');
-    showError((res && res.message) || '更新失败，旧版继续运行');
+  if (!res) return;
+  if (!res.ok) {
+    if (res.stage === 'failed' || res.reason !== 'no-update') enterFailed(res);
+    else {
+      setBusy(false);
+      setStatus('当前已是最新版本', 'up-to-date');
+    }
     return;
   }
+  // 下载并校验通过：主进程已弹确认框，此处按用户选择落界面状态
+  if (res.stage === 'preparing') enterPreparing();
+  else if (res.stage === 'deferred' || res.stage === 'verified') enterVerified(res);
+  else enterVerified(res);
+}
 
-  // 已通过校验并准备安装：主进程会在稍后保存状态、关闭程序并启动安装程序
-  setStatus('准备安装…正在保存状态并关闭当前程序', 'preparing');
-  els.laterBtn.hidden = true;
-  els.updateBtn.hidden = true;
+function onUpdate() {
+  runDownloadPhase('apply');
+}
+
+function onRetry() {
+  runDownloadPhase('retry');
+}
+
+function onCommit() {
+  runDownloadPhase('commit');
 }
 
 function dismiss() {
   if (window.lyricsAPI && window.lyricsAPI.update) window.lyricsAPI.update.dismiss();
 }
 
+/** 重开更新窗时恢复进行中的下载状态：关窗不终止下载，进度也不丢 */
+async function restoreState() {
+  const api = window.lyricsAPI && window.lyricsAPI.update;
+  if (!api || typeof api.state !== 'function') return null;
+  let st = null;
+  try {
+    st = await api.state();
+  } catch (_) {
+    return null;
+  }
+  if (!st || !st.ok || st.state === 'idle') return null;
+  if (st.state === 'downloading') {
+    enterDownloading((st.lastStatus && st.lastStatus.stage === 'downloading' && st.lastStatus) || null);
+    return st;
+  }
+  if (st.state === 'verified') {
+    enterVerified(st.result || {});
+    return st;
+  }
+  if (st.state === 'failed') {
+    enterFailed(st.result || st.lastStatus || {});
+    return st;
+  }
+  return st;
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   els.closeBtn.addEventListener('click', dismiss);
   els.laterBtn.addEventListener('click', dismiss);
   els.recheckBtn.addEventListener('click', runCheck);
-  els.updateBtn.addEventListener('click', onUpdate);
-
-  els.chooseSourceBtn.addEventListener('click', async () => {
-    if (busy) return;
-    try {
-      const res = await window.lyricsAPI.update.chooseSource();
-      if (res && res.ok && res.sourceDir) {
-        els.sourcePath.textContent = res.sourceDir;
-        els.sourcePath.title = res.sourceDir;
-        await runCheck();
-      }
-      // 用户取消：保持原状
-    } catch (_) {
-      /* ignore */
-    }
+  els.updateBtn.addEventListener('click', () => {
+    // 已校验通过时该按钮语义为「立即升级」，直接走安装准备阶段
+    if (els.updateBtn.textContent === '立即升级') onCommit();
+    else onUpdate();
   });
+  els.retryBtn.addEventListener('click', onRetry);
+
+  // v1.5.8 纠偏（r92）：原 chooseSourceBtn「在设置中修改更新源」监听已删除——
+  // 更新来源固定为官方服务器，界面无需任何跳过去改源的入口。
 
   if (window.lyricsAPI && window.lyricsAPI.update && typeof window.lyricsAPI.update.onStatus === 'function') {
     window.lyricsAPI.update.onStatus((status) => {
-      if (status && status.stage === 'error') {
+      if (!status || !status.stage) return;
+      if (status.stage === 'downloading') {
+        enterDownloading(status);
+        return;
+      }
+      if (status.stage === 'retry') {
+        enterRetrying(status);
+        return;
+      }
+      if (status.stage === 'verified') {
+        setStatus('正在校验文件大小与 SHA-256…', 'has-update');
+        return;
+      }
+      if (status.stage === 'await-user') {
+        enterVerified(status.result || null);
+        return;
+      }
+      if (status.stage === 'preparing') {
+        enterPreparing();
+        return;
+      }
+      if (status.stage === 'failed') {
+        enterFailed(status);
+        return;
+      }
+      if (status.stage === 'error') {
         setBusy(false);
+        hideProgress();
         els.updateBtn.hidden = false;
         els.updateBtn.disabled = false;
         els.updateBtn.textContent = '立即更新';
@@ -215,5 +393,8 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   loadSource();
-  runCheck();
+  restoreState().then((st) => {
+    // 正在下载或已有结果时不再重跑检查，避免覆盖当前状态
+    if (!st) runCheck();
+  });
 });

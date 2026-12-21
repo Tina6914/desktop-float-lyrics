@@ -39,17 +39,9 @@
         </button>
       </div>
       <p class="desc" id="updateCheckDesc"></p>
-      <div class="row row-url">
-        <label class="row-label" for="updateSourceInput">更新源地址</label>
-        <div class="input-wrap">
-          <input class="row-input" id="updateSourceInput" type="text" spellcheck="false" placeholder="https://example.com/version.json" />
-        </div>
-      </div>
-      <div class="row-actions">
-        <button class="mini-btn" id="saveSourceBtn" type="button">保存地址</button>
-        <button class="mini-btn ghost" id="clearSourceBtn" type="button">清除</button>
-      </div>
-      <p class="desc" id="updateSourceDesc"></p>
+      <!-- v1.5.8 纠偏（r92）：更新源不可配置，固定从官方服务器网络获取，界面无输入框与选择按钮 -->
+      <p class="desc note" id="updateSourceNote">有新版本时自动从官方服务器（GitHub Releases）通过网络获取安装包，无需也无法配置更新源地址或本地文件夹。</p>
+      <p class="desc" id="updateSourceText"></p>
     </section>
 
     <footer class="foot">

@@ -74,8 +74,9 @@ contextBridge.exposeInMainWorld('lyricsAPI', {
     apply() {
       return Promise.resolve({ ok: false, reason: 'no-update' });
     },
-    chooseSource() {
-      return Promise.resolve({ ok: false, canceled: true });
+    // v1.5.8 纠偏（r92）：chooseSource（选本地更新源）已随该能力从 preload 移除
+    openSettings() {
+      return Promise.resolve({ ok: true });
     },
     onStatus() {},
     dismiss() {},

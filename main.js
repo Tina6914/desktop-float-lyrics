@@ -59,6 +59,9 @@ let lyricsCache = null;
 // v1.2：本地简易更新
 let updater = null;
 let updateWindow = null;
+// v1.5.8：更新任务状态（下载阶段与安装准备阶段严格分离）
+// { state:'downloading'|'verified'|'failed', kind, info, staged, abortBox, lastStatus, result }
+let updateTask = null;
 // v1.4：设置窗口（关闭窗口行为）
 let settingsWindow = null;
 
@@ -296,6 +299,8 @@ function resolveCloseWindowAction() {
  */
 function quitApp() {
   isQuitting = true;
+  // v1.5.8：用户主动退出 App 才终止进行中的下载（关更新窗不终止）
+  abortActiveDownload();
   if (promptWindow && !promptWindow.isDestroyed()) promptWindow.destroy();
   if (cacheWindow && !cacheWindow.isDestroyed()) cacheWindow.destroy();
   if (cacheEditWindow && !cacheEditWindow.isDestroyed()) cacheEditWindow.destroy();
@@ -693,33 +698,269 @@ function postUpdateHealthCheck() {
   }
 }
 
-/** 选择本地 / 局域网更新源目录（含 version.json）并持久化 */
-async function chooseUpdateSource() {
-  const parent = updateWindow && !updateWindow.isDestroyed() ? updateWindow : mainWindow;
-  let result;
+// v1.5.8 纠偏（r92）：原 chooseUpdateSource()「选择本地 / 局域网更新源目录」已删除。
+// 真实用户机上不存在开发者准备的新版数据，本地目录更新源不成立；新版本一律由内置官方
+// 网络源（GitHub Releases）拉清单与下载安装包，界面不再提供任何更新源配置入口。
+
+
+/* ---------------- v1.5.8：更新时序（下载阶段 / 安装准备阶段严格分离） ---------------- */
+
+/**
+ * 推送一条更新状态到更新窗。窗口被关掉时状态仍记在 updateTask.lastStatus，
+ * 重开由 update:state 取回 —— 因此「下载期间关闭更新窗」既不丢进度，也不终止下载。
+ */
+function sendUpdateStatus(payload) {
+  if (updateTask) updateTask.lastStatus = payload;
+  if (updateWindow && !updateWindow.isDestroyed()) {
+    try {
+      updateWindow.webContents.send('update:status', payload);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * 终止进行中的下载。只在用户真正退出 App（quitApp / before-quit）时调用，
+ * 关闭更新窗不算。取消场景由 downloadFile 的 abortBox 分支删除半截件，不留残。
+ */
+function abortActiveDownload() {
+  if (!updateTask || updateTask.state !== 'downloading') return;
+  updateTask.aborted = true;
+  const box = updateTask.abortBox;
+  if (box && typeof box.abort === 'function') {
+    try {
+      box.abort();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * 下载阶段：拉清单 → 下载安装包到系统临时目录 → 「文件完整 + 大小校验 + SHA-256 校验」。
+ * 本阶段绝不关闭主程序、不弹退出提示；进行中的重复调用复用同一任务（幂等，不重复下载）。
+ * @param {boolean} force 为 true 时重新开始下载（界面【重试】）
+ */
+async function runDownloadPhase(force) {
+  if (!updater) return { ok: false, reason: 'not-ready', message: '更新服务未就绪' };
+
+  if (!force && updateTask && updateTask.state === 'downloading') {
+    return updateTask.result || { ok: true, stage: 'downloading', message: '正在下载中' };
+  }
+  if (!force && updateTask && updateTask.state === 'verified' && updateTask.result) {
+    return updateTask.result;
+  }
+
+  let info;
   try {
-    result = await dialog.showOpenDialog(parent, {
-      title: '选择更新源目录（包含 version.json）',
-      properties: ['openDirectory'],
+    info = await updater.checkAuto();
+  } catch (err) {
+    return { ok: false, reason: 'error', message: err && err.message ? err.message : String(err) };
+  }
+  if (!info || !info.ok) {
+    return { ok: false, reason: (info && info.reason) || 'error', message: (info && info.message) || '无法检查更新' };
+  }
+  if (!info.hasUpdate) {
+    return { ok: false, reason: 'no-update', message: '当前已是最新版本' };
+  }
+
+  const kind = info.mode === 'portable' ? 'portable' : 'installer';
+  const abortBox = { aborted: false };
+  updateTask = { state: 'downloading', kind, info, abortBox, staged: null, lastStatus: null, result: null };
+  sendUpdateStatus({ stage: 'downloading', loaded: 0, total: Number(info.fileSize) || 0, attempt: 0, maxRetries: 3, fileName: '' });
+
+  const onProgress = (prog) => {
+    if (!prog) return;
+    if (prog.stage === 'retry') {
+      sendUpdateStatus({
+        stage: 'retry',
+        attempt: prog.attempt,
+        maxRetries: prog.maxRetries,
+        reason: prog.reason,
+        loaded: 0,
+        total: prog.total,
+        fileName: prog.fileName,
+      });
+      return;
+    }
+    sendUpdateStatus({
+      stage: 'downloading',
+      loaded: prog.loaded,
+      total: prog.total,
+      attempt: prog.attempt,
+      maxRetries: prog.maxRetries,
+      fileName: prog.fileName,
     });
-  } catch (err) {
-    return { ok: false, reason: 'dialog-failed', message: err && err.message ? err.message : String(err) };
-  }
+  };
 
-  if (!result || result.canceled || !Array.isArray(result.filePaths) || result.filePaths.length === 0) {
-    return { ok: false, canceled: true };
-  }
-
-  const selected = result.filePaths[0];
+  let staged;
   try {
-    const st = fs.statSync(selected);
-    if (!st.isDirectory()) return { ok: false, reason: 'not-directory', message: '所选路径不是目录' };
+    if (info.sourceKind === 'remote') {
+      if (!info.manifest) {
+        staged = { ok: false, reason: 'manifest-invalid', message: '未能读取更新清单，已终止更新' };
+      } else {
+        // 远程：下载到系统临时目录，边下边算 SHA-256；停滞与大小不符自动重试，失败保留临时件
+        staged = await updater.stageRemote(info.manifest, info.sourceUrl, kind, onProgress, { abortBox });
+      }
+    } else {
+      const manifestResult = updater.readManifest(info.sourceDir);
+      if (!manifestResult.ok) {
+        staged = { ok: false, reason: manifestResult.reason, message: manifestResult.message };
+      } else {
+        staged = updater.stage(manifestResult.manifest, info.sourceDir, kind);
+      }
+    }
   } catch (err) {
-    return { ok: false, reason: 'missing', message: '所选目录不存在或无法访问' };
+    staged = { ok: false, reason: 'io', message: '下载安装包异常：' + (err && err.message ? err.message : String(err)) };
   }
 
-  if (settings) settings.set('updateSourceDir', selected);
-  return { ok: true, sourceDir: selected };
+  // 用户退出 App 触发的取消：不算校验失败，任务作废、残件已删
+  if (updateTask && updateTask.aborted) {
+    updateTask = null;
+    return { ok: false, reason: 'aborted', stage: 'failed', message: '下载已取消', canRetry: true };
+  }
+
+  if (!staged || !staged.ok) {
+    const failed = {
+      ok: false,
+      stage: 'failed',
+      reason: (staged && staged.reason) || 'error',
+      message: (staged && staged.message) || '下载安装包失败，旧版继续运行',
+      canRetry: true,
+      keptPath: (staged && staged.keptPath) || '',
+      attempts: (staged && staged.attempts) || 1,
+    };
+    updateTask = Object.assign({}, updateTask, { state: 'failed', result: failed });
+    sendUpdateStatus({
+      stage: 'failed',
+      reason: failed.reason,
+      message: failed.message,
+      canRetry: true,
+      keptPath: failed.keptPath,
+      attempts: failed.attempts,
+    });
+    return failed;
+  }
+
+  // 三重校验全部通过才进入安装准备阶段；此处仍不退出程序，等用户在弹窗里确认
+  const ready = {
+    ok: true,
+    stage: 'verified',
+    mode: kind,
+    tempPath: staged.tempPath,
+    size: staged.size,
+    attempts: staged.attempts,
+    latestVersion: info.latestVersion,
+    message: '下载完成，文件大小与 SHA-256 校验通过',
+  };
+  updateTask = Object.assign({}, updateTask, { state: 'verified', staged, result: ready });
+  sendUpdateStatus({ stage: 'verified', size: staged.size, attempts: staged.attempts, latestVersion: info.latestVersion });
+  return ready;
+}
+
+/**
+ * 安装准备阶段第一步：弹窗告知「需要关闭桌面悬浮歌词」，用户确认后才退出并执行更新脚本。
+ * 选「稍后再说」时安装包留在临时目录，可随时从更新窗直接升级。
+ */
+async function promptInstallCommit() {
+  if (!updateTask || updateTask.state !== 'verified') {
+    return { ok: false, reason: 'not-verified', message: '安装包尚未下载并校验完成，无法进入安装准备' };
+  }
+  const info = updateTask.info || {};
+  // v1.5.8 纠偏（r83）：确认框只报「新版本号 + 简略更新内容」，不把整段更新日志塞进弹窗
+  const options = {
+    type: 'question',
+    title: '准备安装更新',
+    message: '需要关闭桌面悬浮歌词才能完成更新',
+    detail:
+      '新版本 v' + String(info.latestVersion || '') + '：' + String(info.summary || '修复若干问题并优化使用体验') + '\n' +
+      '安装包已下载并通过文件大小与 SHA-256 校验。点击「立即重启升级」将自动关闭当前程序并开始安装；\n' +
+      '歌词缓存、曲库配置与全部设置都会被保留。点击「稍后再说」则继续使用当前版本，可随时再升级。',
+    buttons: ['立即重启升级', '稍后再说'],
+    defaultId: 0,
+    cancelId: 1,
+    noLink: true,
+  };
+  let res;
+  try {
+    const parent =
+      updateWindow && !updateWindow.isDestroyed()
+        ? updateWindow
+        : mainWindow && !mainWindow.isDestroyed()
+        ? mainWindow
+        : null;
+    res = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options);
+  } catch (err) {
+    return { ok: false, reason: 'dialog-failed', message: '无法弹出安装确认框：' + (err && err.message ? err.message : String(err)) };
+  }
+  const choice = res && typeof res.response === 'number' ? res.response : 1;
+  if (choice !== 0) {
+    sendUpdateStatus({ stage: 'await-user', message: '已保留安装包，可随时点击【立即升级】' });
+    return { ok: true, stage: 'deferred', message: '已取消本次升级，旧版继续运行' };
+  }
+  return commitUpdate();
+}
+
+/**
+ * 安装准备阶段第二步：生成并拉起安装 / 替换助手脚本，随后正常退出程序。
+ * 安装版走 NSIS 静默覆盖安装、便携版走文件替换，两者都等助手脚本落地后才退出；
+ * 拉起失败时不退出，旧版继续运行。
+ */
+function commitUpdate() {
+  if (!updater || !updateTask || updateTask.state !== 'verified') {
+    return { ok: false, reason: 'not-verified', message: '安装包尚未下载并校验完成，无法进入安装准备' };
+  }
+  const kind = updateTask.kind;
+  const staged = updateTask.staged || {};
+
+  try {
+    if (settings) settings.save();
+  } catch (_) {
+    /* ignore */
+  }
+
+  sendUpdateStatus({ stage: 'preparing', message: '正在关闭程序并准备安装…' });
+
+  setTimeout(() => {
+    let launchErr = null;
+    try {
+      const pid = process.pid;
+      if (kind === 'portable') {
+        const originalExe = process.env.PORTABLE_EXECUTABLE_FILE || app.getPath('exe');
+        updater.commitPortable({ tempPath: staged.tempPath, originalExe, pid });
+      } else {
+        const installDir = path.dirname(app.getPath('exe'));
+        const exeName = path.basename(app.getPath('exe'));
+        updater.commitInstaller({ tempPath: staged.tempPath, installDir, exeName, pid });
+      }
+    } catch (err) {
+      launchErr = err;
+    }
+
+    if (launchErr) {
+      // 启动安装程序失败：保留旧版继续运行，不退出
+      updateTask = Object.assign({}, updateTask, {
+        state: 'failed',
+        result: { ok: false, reason: 'launch-failed', message: '启动安装程序失败，旧版继续运行', canRetry: true },
+      });
+      sendUpdateStatus({ stage: 'error', message: '启动安装程序失败：' + (launchErr.message || launchErr) });
+      return;
+    }
+
+    isQuitting = true;
+    if (pipeline) {
+      try {
+        pipeline.shutdown();
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    teardownBridge();
+    app.quit();
+  }, 900);
+
+  return { ok: true, stage: 'preparing', mode: kind, message: '正在关闭程序并安装新版本…' };
 }
 
 /* ---------------- 设置窗口（v1.4） ---------------- */
@@ -733,7 +974,8 @@ function openSettingsWindow() {
 
   settingsWindow = new BrowserWindow({
     width: 460,
-    height: 424,
+    // v1.5.8：更新源区新增「浏览文件夹… / 恢复默认」与高级功能小字备注，加高避免内容裁切
+    height: 470,
     show: false,
     frame: false,
     transparent: false,
@@ -861,9 +1103,10 @@ function buildTrayMenu() {
       click: () => openUpdateWindow(),
     },
     {
-      label: '选择更新源目录',
+      // v1.5.8：更新源改为设置页文本框（可填远程地址或本地文件夹），不再强制弹目录选择框
+      label: '设置更新源…',
       click: () => {
-        chooseUpdateSource();
+        openSettingsWindow();
       },
     },
     { type: 'separator' },
@@ -1049,15 +1292,18 @@ if (!gotLock) {
 
   ipcMain.handle('update:source', () => {
     if (!updater) return { ok: false, reason: 'not-ready', message: '更新服务未就绪' };
-    const manifestUrl = updater.resolveManifestUrl();
+    // v1.5.8：回传「生效更新源」——含来源（自定义 / 旧目录配置 / 内置默认）与界面展示文本
+    const src = updater.resolveSource();
     return {
       ok: true,
       currentVersion: updater.getCurrentVersion(),
       mode: updater.getMode(),
-      // v1.5：已配置更新源地址时走远程，否则沿用原有本地 / 局域网目录源
-      sourceKind: manifestUrl ? 'remote' : 'local',
-      sourceUrl: manifestUrl,
-      sourceDir: updater.resolveSourceDir(),
+      sourceKind: src.kind,
+      sourceUrl: src.kind === 'remote' ? src.url : '',
+      sourceDir: src.kind === 'local' ? src.dir : updater.resolveSourceDir(),
+      sourceFrom: src.from,
+      defaultSourceUrl: updater.getDefaultSourceUrl(),
+      usingDefaultSource: src.from === 'default',
       autoCheckEnabled: updater.isAutoCheckEnabled(),
     };
   });
@@ -1071,101 +1317,45 @@ if (!gotLock) {
     }
   });
 
-  ipcMain.handle('update:choose-source', () => chooseUpdateSource());
+  // v1.5.8 纠偏（r92）：update:choose-source 已随本地更新源能力一并移除，界面不再暴露该入口
 
+
+  // v1.5.8：「立即更新」= 下载阶段（可后台跑、持续上报进度、不关闭主程序），
+  // 三重校验通过后由 promptInstallCommit 弹窗确认，确认后才退出并拉起安装 / 替换脚本
   ipcMain.handle('update:apply', async () => {
-    if (!updater) return { ok: false, reason: 'not-ready', message: '更新服务未就绪' };
+    const result = await runDownloadPhase(false);
+    if (result && result.ok) return promptInstallCommit();
+    return result;
+  });
 
-    let info;
-    try {
-      info = await updater.checkAuto();
-    } catch (err) {
-      return { ok: false, reason: 'error', message: err && err.message ? err.message : String(err) };
-    }
-    if (!info || !info.ok) {
-      return { ok: false, reason: (info && info.reason) || 'error', message: (info && info.message) || '无法检查更新' };
-    }
-    if (!info.hasUpdate) {
-      return { ok: false, reason: 'no-update', message: '当前已是最新版本' };
-    }
+  // v1.5.8：界面【重试】→ 重新开始下载阶段（旧保留件由 stageRemote 按「只留最近 1 件」清理）
+  ipcMain.handle('update:retry', async () => {
+    const result = await runDownloadPhase(true);
+    if (result && result.ok) return promptInstallCommit();
+    return result;
+  });
 
-    const kind = info.mode === 'portable' ? 'portable' : 'installer';
-    let staged;
-    if (info.sourceKind === 'remote') {
-      if (!info.manifest) {
-        return { ok: false, reason: 'invalid-manifest', message: '未能读取更新清单，已终止更新' };
-      }
-      // v1.5：远程下载安装包到系统临时目录，边下边算 SHA-256；失败即丢弃半截文件，旧版继续运行
-      staged = await updater.stageRemote(info.manifest, info.sourceUrl, kind, (prog) => {
-        if (updateWindow && !updateWindow.isDestroyed()) {
-          updateWindow.webContents.send('update:status', {
-            stage: 'downloading',
-            loaded: prog.loaded,
-            total: prog.total,
-            fileName: prog.fileName,
-          });
-        }
-      });
-    } else {
-      const manifestResult = updater.readManifest(info.sourceDir);
-      if (!manifestResult.ok) {
-        return { ok: false, reason: manifestResult.reason, message: manifestResult.message };
-      }
-      staged = updater.stage(manifestResult.manifest, info.sourceDir, kind);
-    }
-    if (!staged.ok) {
-      // 下载 / 复制 / 校验失败：旧版继续运行，不退出、不替换任何文件
-      return { ok: false, reason: staged.reason, message: staged.message };
-    }
+  // v1.5.8：下载校验已通过但用户先选了「稍后再说」，之后可从更新窗直接【立即升级】
+  ipcMain.handle('update:commit', async () => promptInstallCommit());
 
-    // 校验通过：先保存当前必要状态（settings 已即时落盘，这里显式再保存一次）
-    try {
-      if (settings) settings.save();
-    } catch (_) {
-      /* ignore */
-    }
+  // v1.5.8：更新窗重开时恢复当前状态（下载期间关窗既不终止下载也不丢进度）
+  ipcMain.handle('update:state', () => {
+    if (!updater) return { ok: false, reason: 'not-ready' };
+    if (!updateTask) return { ok: true, state: 'idle' };
+    return {
+      ok: true,
+      state: updateTask.state,
+      kind: updateTask.kind,
+      latestVersion: (updateTask.info && updateTask.info.latestVersion) || '',
+      lastStatus: updateTask.lastStatus || null,
+      result: updateTask.result || null,
+    };
+  });
 
-    // 稍后提交：先让界面显示“准备安装”，再正常关闭程序并启动安装程序
-    setTimeout(() => {
-      let launchErr = null;
-      try {
-        const pid = process.pid;
-        if (kind === 'portable') {
-          const originalExe = process.env.PORTABLE_EXECUTABLE_FILE || app.getPath('exe');
-          updater.commitPortable({ tempPath: staged.tempPath, originalExe, pid });
-        } else {
-          const installDir = path.dirname(app.getPath('exe'));
-          const exeName = path.basename(app.getPath('exe'));
-          updater.commitInstaller({ tempPath: staged.tempPath, installDir, exeName, pid });
-        }
-      } catch (err) {
-        launchErr = err;
-      }
-
-      if (launchErr) {
-        // 启动安装程序失败：保留旧版继续运行
-        if (updateWindow && !updateWindow.isDestroyed()) {
-          updateWindow.webContents.send('update:status', {
-            stage: 'error',
-            message: '启动安装程序失败：' + (launchErr.message || launchErr),
-          });
-        }
-        return;
-      }
-
-      isQuitting = true;
-      if (pipeline) {
-        try {
-          pipeline.shutdown();
-        } catch (_) {
-          /* ignore */
-        }
-      }
-      teardownBridge();
-      app.quit();
-    }, 900);
-
-    return { ok: true, stage: 'prepared', mode: kind, message: '准备安装…' };
+  // v1.5.8：更新窗「在设置中修改…」直接跳设置页文本框，不再强制弹目录选择框
+  ipcMain.handle('update:open-settings', () => {
+    openSettingsWindow();
+    return { ok: true };
   });
 
   // v1.4：读取 / 写入「关闭窗口行为」。不传 value 即读取；写入时由 SettingsStore 归一化非法值
@@ -1181,27 +1371,35 @@ if (!gotLock) {
     return { ok: true, action };
   });
 
-  // v1.5：读取 / 写入「自动更新检查」开关与「更新源地址」。不传 payload 即读取；写入由 SettingsStore 归一化非法值
+  // v1.5.8 纠偏（r92）：更新源不可配置——本 IPC 只负责「自动更新检查」开关。
+  // 传入 url / reset 一律忽略（不写用户配置、不改用户文件），响应回传当前固定生效的
+  // 官方网络源供界面展示；configurable=false 明确告知前端无编辑能力。
   ipcMain.handle('settings:update-config', (_event, payload) => {
-    if (!settings) return { ok: false, reason: 'not-ready', enabled: true, url: '' };
-    if (payload === undefined) {
-      return { ok: true, enabled: settings.get('updateCheckEnabled') !== false, url: settings.get('updateSourceUrl') || '' };
-    }
-    if (payload && typeof payload === 'object') {
-      if (payload.enabled !== undefined) settings.set('updateCheckEnabled', payload.enabled);
-      if (payload.url !== undefined) settings.set('updateSourceUrl', payload.url);
+    if (!settings) return { ok: false, reason: 'not-ready', enabled: true, configurable: false };
+    if (payload && typeof payload === 'object' && payload.enabled !== undefined) {
+      settings.set('updateCheckEnabled', payload.enabled);
     }
     const enabled = settings.get('updateCheckEnabled') !== false;
-    const url = settings.get('updateSourceUrl') || '';
-    // 广播完整设置快照：悬浮窗据此维持 ✕ 提示语义，其它窗口据此刷新更新配置
+    const src = updater
+      ? updater.resolveSource()
+      : { kind: 'remote', url: '', dir: '', from: 'default' };
+    // 广播设置快照：悬浮窗据此维持 ✕ 提示语义；不再广播更新源字段
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('settings:changed', {
         closeWindowAction: settings.get('closeWindowAction'),
         updateCheckEnabled: enabled,
-        updateSourceUrl: url,
       });
     }
-    return { ok: true, enabled, url };
+    return {
+      ok: true,
+      enabled,
+      sourceKind: src.kind,
+      sourceFrom: src.from,
+      effective: src.kind === 'remote' ? src.url : src.dir,
+      defaultSourceUrl: updater ? updater.getDefaultSourceUrl() : '',
+      usingDefaultSource: src.from === 'default',
+      configurable: false,
+    };
   });
 
   ipcMain.on('settings:close', () => {
@@ -1304,6 +1502,8 @@ if (!gotLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    // v1.5.8：用户退出 App 时终止仍在进行的下载（删除半截件），不影响旧版继续可用
+    abortActiveDownload();
     if (pipeline) pipeline.shutdown();
     teardownBridge();
   });

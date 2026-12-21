@@ -30,8 +30,20 @@ function parseArgs(argv) {
     // v1.5：可选的安装包公网直链（不传则字段缺失，清单结构与旧版完全一致）
     else if (key === '--download-url') out.downloadUrl = argv[++i];
     else if (key === '--portable-download-url') out.portableDownloadUrl = argv[++i];
+    // v1.5.8 纠偏：弹窗展示用的「简略更新内容」（非整段更新日志）与 ASCII 资产名前缀
+    else if (key === '--summary') out.summary = argv[++i];
+    else if (key === '--summary-file') out.summaryFile = argv[++i];
+    else if (key === '--asset-prefix') out.assetPrefix = argv[++i];
   }
   return out;
+}
+
+/** v1.5.8 纠偏（M5）：按候选名命中发布目录里实际存在的资产，避免中文/ASCII 名不一致导致漏字段 */
+function pickExistingAsset(dir, candidates) {
+  for (const name of candidates) {
+    if (fs.existsSync(path.join(dir, name))) return name;
+  }
+  return '';
 }
 
 function sha256File(filePath) {
@@ -71,6 +83,27 @@ function buildChangelog(version, args) {
   );
 }
 
+/**
+ * v1.5.8 纠偏（r84）：简略更新内容——更新弹窗只显示「新版本号 + 一句话说明」，
+ * 完整更新日志留在更新窗折叠区。取 --summary-file 首段（或 --summary 直传），压掉换行、限长 120 字。
+ */
+function buildSummary(args) {
+  let raw = '';
+  if (args.summaryFile) {
+    raw = fs.readFileSync(path.resolve(args.summaryFile), 'utf8').replace(/^\uFEFF/, '');
+  } else if (args.summary) {
+    raw = String(args.summary);
+  }
+  const text = raw
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/^#+\s*/, '').replace(/^[-*•]\s*/, '').replace(/\*\*/g, '').trim())
+    .filter((line) => line && !/^v?\d+(\.\d+){1,3}/i.test(line))
+    .join('；');
+  if (!text) return '';
+  return text.length > 120 ? text.slice(0, 120) + '…' : text;
+}
+
 function main() {
   const args = parseArgs(process.argv);
   const dir = path.resolve(args.dir || 'dist');
@@ -78,8 +111,21 @@ function main() {
   const version = args.version || pkg.version;
   const productName = (pkg.build && pkg.build.productName) || pkg.name;
 
-  const setupName = `${productName}-${version}-setup.exe`;
-  const portableName = `${productName}-${version}-portable.exe`;
+  // v1.5.8 纠偏（M5）：清单文件名必须与上传到 GitHub 的资产名逐字一致。GitHub 会剥掉资产名里的
+  // 非 ASCII 字符（中文名被存成前导 '-'），因此统一用 ASCII 前缀（默认 floatlyrics，与
+  // package.json build.nsis/portable.artifactName 保持同值）；仍兼容旧中文产物名并给出告警。
+  const assetPrefix = String(args.assetPrefix || 'floatlyrics').trim();
+  const setupName = pickExistingAsset(dir, [
+    `${assetPrefix}-${version}-setup.exe`,
+    `${productName}-${version}-setup.exe`,
+  ]) || `${assetPrefix}-${version}-setup.exe`;
+  const portableName = pickExistingAsset(dir, [
+    `${assetPrefix}-${version}-portable.exe`,
+    `${productName}-${version}-portable.exe`,
+  ]);
+  if (setupName.startsWith(`${productName}-`)) {
+    console.warn(`[make-version-json] 警告：命中中文名资产 ${setupName}，上传 GitHub 后资产名会被改写，清单将失配`);
+  }
   const setupPath = path.join(dir, setupName);
   const portablePath = path.join(dir, portableName);
 
@@ -88,8 +134,11 @@ function main() {
     process.exit(1);
   }
 
+  const summary = buildSummary(args);
   const manifest = {
     version,
+    // v1.5.8：更新弹窗首屏文案（旧客户端忽略该字段，不影响 REQUIRED_FIELDS 校验）
+    ...(summary ? { summary } : {}),
     changelog: buildChangelog(version, args),
     setupPath: setupName,
     fileSize: fs.statSync(setupPath).size,

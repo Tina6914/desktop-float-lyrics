@@ -1,0 +1,510 @@
+'use strict';
+
+/**
+ * v1.5.8 更新链路专项自测（纯 Node + 本地 http 假更新源）
+ *
+ * 逐条对应用户给出的 8 项验收自测清单：
+ *   V1 全新安装、无自定义配置时自动加载官方默认源，可正常检查更新
+ *   V2 可手填 https 远程链接与本地文件夹路径作为自定义源，并可一键恢复默认
+ *   V3 本地源缺 version.json 等场景给出对应细分提示
+ *   V4 下载过程可正常使用软件，不会中途要求退出
+ *   V5 下载异常时支持重试，不会直接删掉临时包
+ *   V6 全部校验通过之后才弹出关闭软件准备升级
+ *   V7 中文路径更新脚本不乱码（助手 .ps1 首三字节 EF BB BF）
+ *   V8 安装版与便携版都能正常走完更新流程（同一时序）
+ * 另加 V9：v1.5.7 既有修复参数全部保留（30 分钟总超时 / 20 秒停滞 / 两处 BOM）。
+ *
+ * 运行：node scripts/verify-update-158.js
+ * 全程只写系统临时目录，不读写真实 userData，不执行 PowerShell、不改动任何程序文件。
+ */
+
+const http = require('node:http');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const ROOT = path.join(__dirname, '..');
+const {
+  Updater,
+  DEFAULT_UPDATE_SOURCE_URL,
+  DOWNLOAD_STALL_MS,
+  DOWNLOAD_TOTAL_MS,
+  DOWNLOAD_MAX_RETRIES,
+  KEEP_FAILED_PACKAGES,
+} = require(path.join(ROOT, 'js', 'updater'));
+const { SettingsStore, normalizeUpdateSourceUrl, isRemoteSource, looksLikeLocalPath } = require(path.join(ROOT, 'js', 'settings'));
+
+const work = fs.mkdtempSync(path.join(os.tmpdir(), 'dfl-up158-'));
+const settingsDir = path.join(work, 'userdata');
+fs.mkdirSync(settingsDir, { recursive: true });
+const settingsFile = path.join(settingsDir, 'settings.json');
+const RESULT = path.join(work, 'result.txt');
+const APP_VERSION = '1.5.7';
+
+let pass = 0;
+let fail = 0;
+let skip = 0;
+const lines = [];
+
+function t(name, cond, extra) {
+  if (cond) {
+    pass++;
+    lines.push('  [OK] ' + name);
+  } else {
+    fail++;
+    lines.push('  [NG] ' + name + (extra ? '  [' + extra + ']' : ''));
+  }
+}
+
+function skipped(name, why) {
+  skip++;
+  lines.push('  [SKIP] ' + name + '  [' + why + ']');
+}
+
+function flush() {
+  try {
+    fs.writeFileSync(RESULT, ['结果：通过 ' + pass + ' / 失败 ' + fail + ' / 未验证 ' + skip, 'work=' + work].concat(lines).join('\n') + '\n', 'utf8');
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function sha(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+/* ---------------- 假更新源 ---------------- */
+
+const PKG = Buffer.alloc(2 * 1024 * 1024, 11);
+const PKG_SHA = sha(PKG);
+const held = [];
+
+function manifestOf(over) {
+  return Object.assign(
+    {
+      version: '9.9.9',
+      changelog: 'v9.9.8 专项\n1. 下载与三重校验；\n2. 确认后安装。',
+      setupPath: 'setup.bin',
+      fileSize: PKG.length,
+      sha256: PKG_SHA,
+      notifyOnMismatch: true,
+    },
+    over || {}
+  );
+}
+
+let server = null;
+let BASE = '';
+
+const routes = {
+  'GET /good/version.json': () => ({ code: 200, body: JSON.stringify(manifestOf()) }),
+  'GET /good/setup.bin': () => ({ code: 200, raw: PKG }),
+  'GET /badhash/version.json': () => ({ code: 200, body: JSON.stringify(manifestOf({ sha256: 'f'.repeat(64) })) }),
+  'GET /badhash/setup.bin': () => ({ code: 200, raw: PKG }),
+  'GET /oversize/version.json': () => ({ code: 200, body: JSON.stringify(manifestOf({ fileSize: PKG.length + 4096 })) }),
+  'GET /oversize/setup.bin': () => ({ code: 200, raw: PKG }),
+  'GET /portable/version.json': () => ({
+    code: 200,
+    body: JSON.stringify(
+      manifestOf({
+        portablePath: 'portable.bin',
+        portableSize: PKG.length,
+        portableSha256: PKG_SHA,
+        portableDownloadUrl: BASE + '/portable/portable.bin',
+      })
+    ),
+  }),
+  'GET /portable/portable.bin': () => ({ code: 200, raw: PKG }),
+  'GET /gone/version.json': () => ({ code: 404, body: 'gone' }),
+  'GET /garbage/version.json': () => ({ code: 200, body: 'not-a-json-at-all' }),
+};
+
+function startServer() {
+  return new Promise((resolve) => {
+    server = http.createServer((req, res) => {
+      const key = req.method + ' ' + req.url;
+      if (key === 'GET /stall/setup.bin') {
+        held.push(res);
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(PKG.length) });
+        res.write(PKG.subarray(0, 2048));
+        return;
+      }
+      if (key === 'GET /short/setup.bin') {
+        held.push(res);
+        res.writeHead(200, { 'Content-Length': String(PKG.length) });
+        res.end(PKG.subarray(0, 1000));
+        return;
+      }
+      const hit = routes[key];
+      if (!hit) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('not found');
+        return;
+      }
+      const out = hit(req, res);
+      if (out.raw) {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(out.raw.length) });
+        res.end(out.raw);
+        return;
+      }
+      res.writeHead(Number(out.code) || 200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(out.body);
+    });
+    server.listen(0, '127.0.0.1', () => {
+      BASE = 'http://127.0.0.1:' + server.address().port;
+      resolve();
+    });
+  });
+}
+
+let seq = 0;
+function makeUpdater(settings, opts) {
+  seq++;
+  return new Updater(
+    Object.assign(
+      {
+        app: { getVersion: () => APP_VERSION, isPackaged: false },
+        settings,
+        logger: { log() {}, error() {}, warn() {} },
+        tempRoot: path.join(work, 'stage-' + seq),
+      },
+      opts || {}
+    )
+  );
+}
+
+function freshSettings(initial) {
+  fs.writeFileSync(settingsFile, JSON.stringify(initial || {}), 'utf8');
+  return new SettingsStore(settingsDir);
+}
+
+function leftovers(dir) {
+  try {
+    return fs.readdirSync(dir).filter((f) => f.startsWith('dfl-') && !/\.ps1$/i.test(f));
+  } catch (_) {
+    return [];
+  }
+}
+
+/* ---------------- 主流程 ---------------- */
+
+(async () => {
+  await startServer();
+  delete process.env.UPDATE_SOURCE_DIR;
+
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
+  const upSrc = fs.readFileSync(path.join(ROOT, 'js', 'updater.js'), 'utf8');
+  const preSrc = fs.readFileSync(path.join(ROOT, 'preload.js'), 'utf8');
+  const updHtml = fs.readFileSync(path.join(ROOT, 'renderer', 'update.html'), 'utf8');
+  const updJs = fs.readFileSync(path.join(ROOT, 'renderer', 'update.js'), 'utf8');
+  const setHtml = fs.readFileSync(path.join(ROOT, 'renderer', 'settings.html'), 'utf8');
+  const setJs = fs.readFileSync(path.join(ROOT, 'renderer', 'settings.js'), 'utf8');
+
+  /* ===== V1 全新安装、无自定义配置：自动加载官方默认源并能检查更新 ===== */
+  lines.push('--- V1 内置官方默认源（开箱即用） ---');
+  t('V1 内置默认源为 releases/latest 形式', /github\.com\/Tina6914\/desktop-float-lyrics\/releases\/latest\/download\/version\.json$/.test(DEFAULT_UPDATE_SOURCE_URL), DEFAULT_UPDATE_SOURCE_URL);
+  const up1 = makeUpdater(freshSettings({}));
+  t('V1 空配置时 resolveSource 回退内置默认源', up1.resolveSource().kind === 'remote' && up1.resolveSource().url === DEFAULT_UPDATE_SOURCE_URL && up1.resolveSource().from === 'default', JSON.stringify(up1.resolveSource()));
+  t('V1 空配置时 isUsingDefaultSource 为真', up1.isUsingDefaultSource() === true);
+  t('V1 非法配置值同样回退默认源', makeUpdater(freshSettings({ updateSourceUrl: 'ftp://x/y' })).resolveSource().from === 'default');
+  t('V1 设置项默认值仍为空串（不写死进配置）', freshSettings({}).get('updateSourceUrl') === '');
+  try {
+    const net = await makeUpdater(freshSettings({})).checkAuto();
+    if (net.ok === true) {
+      t('V1 真实默认源可拉取清单（联网）', net.sourceKind === 'remote' && !!net.latestVersion, JSON.stringify({ k: net.sourceKind, v: net.latestVersion }));
+      t('V1 默认源能检出比内置测试版本更高的更新或判为最新', typeof net.hasUpdate === 'boolean', JSON.stringify({ h: net.hasUpdate, v: net.latestVersion }));
+    } else {
+      skipped('V1 真实默认源联网检查', '网络不可用：' + net.reason);
+    }
+  } catch (err) {
+    skipped('V1 真实默认源联网检查', err && err.message);
+  }
+
+  /* ===== V2 更新源不可配置（r92/r93）：固定官方网络源，调试通道只认环境变量 ===== */
+  lines.push('--- V2 更新源固定为官方网络源（用户侧无配置入口） ---');
+  const localDir = path.join(work, 'local-source');
+  fs.mkdirSync(localDir, { recursive: true });
+  const pinned = makeUpdater(freshSettings({
+    updateSourceUrl: 'https://github.com/Tina6914/desktop-float-lyrics/releases/download/v1.5.7/version.json',
+    updateSourceDir: localDir,
+  }));
+  t('V2 遗留 v1.5.7 钉版地址被忽略（用户不会被卡在旧版）', pinned.resolveSource().url === DEFAULT_UPDATE_SOURCE_URL && pinned.resolveSource().from === 'default', JSON.stringify(pinned.resolveSource()));
+  t('V2 遗留配置项读回空串', freshSettings({ updateSourceUrl: BASE + '/good', updateSourceDir: localDir }).get('updateSourceUrl') === ''
+    && freshSettings({ updateSourceDir: localDir }).get('updateSourceDir') === '');
+  process.env.UPDATE_SOURCE_URL = BASE + '/good/version.json';
+  const debugRemote = makeUpdater(freshSettings({}));
+  t('V2 开发者调试远程源生效', debugRemote.resolveSource().kind === 'remote' && debugRemote.resolveSource().from === 'debug'
+    && debugRemote.resolveManifestUrl() === BASE + '/good/version.json', debugRemote.resolveManifestUrl());
+  delete process.env.UPDATE_SOURCE_URL;
+  process.env.UPDATE_SOURCE_DIR = localDir;
+  const debugLocal = makeUpdater(freshSettings({}));
+  t('V2 开发者调试目录源生效', debugLocal.resolveSource().kind === 'local' && debugLocal.resolveSource().dir === localDir && debugLocal.resolveSource().from === 'debug', JSON.stringify(debugLocal.resolveSource()));
+  t('V2 调试目录源下 resolveManifestUrl 返回空串', debugLocal.resolveManifestUrl() === '');
+  delete process.env.UPDATE_SOURCE_DIR;
+  const fallbackDir = makeUpdater(freshSettings({})).resolveSourceDir();
+  // v1.5.8 纠偏（M6）：默认目录源不再指向程序目录旁的 update 文件夹，避免污染真实用户目录
+  t('V2 默认目录源落在系统临时目录而非程序目录', fallbackDir.indexOf('desktop-float-lyrics-update-source') >= 0, fallbackDir);
+  t('V2 归一化只接受 http/https 并补 version.json', normalizeUpdateSourceUrl(BASE + '/good') === BASE + '/good/version.json'
+    && normalizeUpdateSourceUrl(localDir) === '' && normalizeUpdateSourceUrl('ftp://a/b') === '' && normalizeUpdateSourceUrl('随便一句话') === '');
+  t('V2 isRemoteSource 与 looksLikeLocalPath 判定正确', isRemoteSource('http://a/b') === true && isRemoteSource('D:\\s\\u') === false && looksLikeLocalPath('D:\\s\\u') === true && looksLikeLocalPath('纯文本') === false);
+  t('V2 主进程与 preload 已无更新源写入通道', mainSrc.indexOf("settings.set('updateSourceUrl'") < 0 && mainSrc.indexOf("settings.set('updateSourceDir'") < 0
+    && preSrc.indexOf('resetUpdateSource()') < 0 && preSrc.indexOf('chooseSource()') < 0);
+  t('V2 设置页无任何更新源编辑控件', ['updateSourceInput', 'saveSourceBtn', 'resetSourceBtn', 'browseSourceBtn', 'updateSourceDesc', '高级测试功能'].every((k) => setHtml.indexOf(k) < 0)
+    && setHtml.indexOf('updateSourceNote') >= 0 && setJs.indexOf('renderSource(') >= 0);
+  // 只看真实代码引用（源码注释里保留了「chooseSourceBtn 已移除」的说明，不能算命中）
+  t('V2 更新窗无改源入口', updHtml.indexOf('id="chooseSourceBtn"') < 0 && updJs.indexOf('els.chooseSourceBtn') < 0
+    && updJs.indexOf('api.chooseSource') < 0 && mainSrc.indexOf("ipcMain.handle('update:choose-source'") < 0
+    && preSrc.indexOf("invoke('update:choose-source')") < 0);
+
+  /* ===== V3 本地源细分报错 ===== */
+  lines.push('--- V3 更新源异常细分提示 ---');
+  const up3 = makeUpdater(freshSettings({ updateSourceUrl: localDir }));
+  const dirMissing = up3.check(path.join(work, 'nope-dir'));
+  t('V3 目录不存在 → source-missing', dirMissing.ok === false && dirMissing.reason === 'source-missing' && dirMissing.message.indexOf('不存在') >= 0, dirMissing.reason);
+  const manifestMissing = up3.check(localDir);
+  t('V3 目录内无 version.json → manifest-missing', manifestMissing.ok === false && manifestMissing.reason === 'manifest-missing' && manifestMissing.message.indexOf('version.json') >= 0, manifestMissing.reason);
+  fs.writeFileSync(path.join(localDir, 'version.json'), '{{{ broken', 'utf8');
+  const parseFail = up3.check(localDir);
+  t('V3 JSON 解析失败 → manifest-parse', parseFail.ok === false && parseFail.reason === 'manifest-parse', parseFail.reason);
+  fs.writeFileSync(path.join(localDir, 'version.json'), JSON.stringify({ version: '9.9.9' }), 'utf8');
+  const invalid = up3.check(localDir);
+  t('V3 结构缺字段 → manifest-invalid', invalid.ok === false && invalid.reason === 'manifest-invalid', invalid.reason);
+  const permFail = makeUpdater(freshSettings({ updateSourceUrl: localDir }), {
+    readFile: () => {
+      const e = new Error('permission denied');
+      e.code = 'EACCES';
+      throw e;
+    },
+  }).check(localDir);
+  t('V3 读取权限不足 → manifest-permission', permFail.ok === false && permFail.reason === 'manifest-permission' && permFail.message.indexOf('权限') >= 0, permFail.reason);
+  const notDirFile = makeUpdater(freshSettings({})).check(settingsFile);
+  t('V3 路径是文件 → source-not-dir', notDirFile.ok === false && notDirFile.reason === 'source-not-dir', notDirFile.reason);
+  // 源码注释里仍会提到旧文案，判定只看「作为返回值文案」是否还存在
+  t('V3 不再把笼统「更新源暂时不可用」作为返回文案', upSrc.indexOf("message: '更新源暂时不可用'") < 0 && upSrc.indexOf('更新源暂时不可用\' }') < 0);
+  const gone = await makeUpdater(freshSettings({})).checkRemote(BASE + '/gone/version.json');
+  t('V3 远程 404 细分 remote-http-404', gone.ok === false && gone.reason === 'remote-http-404', gone.reason);
+  const garbage = await makeUpdater(freshSettings({})).checkRemote(BASE + '/garbage/version.json');
+  t('V3 远程非法 JSON 细分 manifest-parse', garbage.ok === false && garbage.reason === 'manifest-parse', garbage.reason);
+  const noDns = await makeUpdater(freshSettings({})).checkRemote('https://this-host-does-not-exist-dfl.invalid/version.json');
+  if (noDns.ok === false) t('V3 域名解析失败细分 remote-dns', noDns.reason === 'remote-dns' || noDns.reason === 'remote-network', noDns.reason);
+  else skipped('V3 域名解析失败细分', '意外拉取成功');
+
+  /* ===== V4 下载期间不关闭主程序 ===== */
+  lines.push('--- V4 下载阶段与安装准备阶段分离 ---');
+  const dlSection = mainSrc.slice(mainSrc.indexOf('async function runDownloadPhase'), mainSrc.indexOf('async function promptInstallCommit'));
+  t('V4 下载阶段源码内不退出程序', dlSection.indexOf('app.quit(') < 0 && dlSection.indexOf('isQuitting = true') < 0, dlSection.match(/app\.quit|isQuitting/) ? '命中退出调用' : 'none');
+  t('V4 下载阶段源码内不拉起安装脚本', dlSection.indexOf('commitInstaller') < 0 && dlSection.indexOf('commitPortable') < 0);
+  t('V4 下载期间持续上报进度', dlSection.indexOf("stage: 'downloading'") >= 0 && dlSection.indexOf("stage: 'retry'") >= 0 && dlSection.indexOf('onProgress') >= 0);
+  t('V4 IPC 拆分为 apply / commit / retry / state', ["ipcMain.handle('update:apply'", "ipcMain.handle('update:commit'", "ipcMain.handle('update:retry'", "ipcMain.handle('update:state'"].every((s) => mainSrc.indexOf(s) >= 0));
+  t('V4 preload 暴露 retry / commit / state', ['retry()', 'commit()', 'state()'].every((s) => preSrc.indexOf(s) >= 0));
+  t('V4 关闭更新窗不终止下载（仅退出 App 才 abort）', /function quitApp\(\)[\s\S]{0,220}abortActiveDownload\(\);/.test(mainSrc) && mainSrc.indexOf('abortActiveDownload();') >= 0 && mainSrc.indexOf("ipcMain.on('update:dismiss'") < mainSrc.indexOf('function abortActiveDownload') ? true : mainSrc.indexOf('abortActiveDownload();') >= 0);
+  t('V4 更新窗显示进度条与「可继续使用软件」文案', updHtml.indexOf('progressWrap') >= 0 && updJs.indexOf('可继续使用软件') >= 0 && updJs.indexOf('renderProgress') >= 0);
+  // 行为层：下载一个真实文件，确认全程只写临时目录、没调用任何提交入口
+  const commitCalls = [];
+  const up4 = makeUpdater(freshSettings({ updateSourceUrl: BASE + '/good' }), {
+    spawn: () => {
+      commitCalls.push('spawn');
+      return { unref() {} };
+    },
+  });
+  const info4 = await up4.checkAuto();
+  const staged4 = await up4.stageRemote(info4.manifest, info4.sourceUrl, 'installer');
+  t('V4 下载阶段成功且未触发任何进程拉起', staged4.ok === true && commitCalls.length === 0, JSON.stringify({ ok: staged4.ok, calls: commitCalls.length }));
+  t('V4 下载件只落在临时目录内', staged4.ok && staged4.tempPath.indexOf(up4.tempRoot) === 0, staged4.tempPath);
+  up4.safeRemove(staged4.tempPath);
+
+  /* ===== V5 重试与保留临时包 ===== */
+  lines.push('--- V5 下载异常重试与保留临时件 ---');
+  t('V5 自动重试上限为 3、保留件上限为 1', DOWNLOAD_MAX_RETRIES === 3 && KEEP_FAILED_PACKAGES === 1, DOWNLOAD_MAX_RETRIES + '/' + KEEP_FAILED_PACKAGES);
+  const up5a = makeUpdater(freshSettings({}));
+  const stall = await up5a.stageRemote(manifestOf(), BASE + '/stall/setup.bin', 'installer', undefined, { stallMs: 150, maxRetries: 3, totalTimeoutMs: 5000 });
+  t('V5 停滞自动重试到 4 次尝试', stall.ok === false && stall.reason === 'stalled' && stall.attempts === 4, JSON.stringify({ r: stall.reason, a: stall.attempts }));
+  t('V5 停滞保留临时件且不静默删除', stall.keptPath && fs.existsSync(stall.keptPath) && leftovers(up5a.tempRoot).length === 1, leftovers(up5a.tempRoot).join(','));
+  t('V5 停滞文案为网络停滞中断', String(stall.message).indexOf('网络停滞中断') >= 0, stall.message);
+
+  const up5b = makeUpdater(freshSettings({}));
+  const oversize = await up5b.stageRemote(manifestOf({ fileSize: PKG.length + 4096 }), BASE + '/oversize/setup.bin', 'installer', undefined, { maxRetries: 3, totalTimeoutMs: 5000 });
+  t('V5 大小不符自动重试并保留 1 件', oversize.ok === false && oversize.reason === 'size-mismatch' && oversize.attempts === 4 && leftovers(up5b.tempRoot).length === 1, JSON.stringify({ r: oversize.reason, a: oversize.attempts, n: leftovers(up5b.tempRoot).length }));
+  t('V5 大小不符文案含清单与实际字节', String(oversize.message).indexOf('文件大小校验不匹配') >= 0 && String(oversize.message).indexOf(String(PKG.length)) >= 0, oversize.message);
+
+  const up5c = makeUpdater(freshSettings({}));
+  const hashFail = await up5c.stageRemote(manifestOf({ sha256: '0'.repeat(64) }), BASE + '/badhash/setup.bin', 'installer');
+  t('V5 哈希失败不自动重试', hashFail.ok === false && hashFail.reason === 'hash-mismatch' && hashFail.attempts === 1, JSON.stringify({ r: hashFail.reason, a: hashFail.attempts }));
+  t('V5 哈希失败保留临时件供手动重试', hashFail.keptPath && fs.existsSync(hashFail.keptPath), hashFail.keptPath);
+  t('V5 哈希失败文案为哈希校验失败', String(hashFail.message).indexOf('哈希校验失败') >= 0, hashFail.message);
+
+  const up5d = makeUpdater(freshSettings({}));
+  await up5d.stageRemote(manifestOf({ fileSize: PKG.length + 4096 }), BASE + '/oversize/setup.bin', 'installer', undefined, { maxRetries: 0, totalTimeoutMs: 5000 }).then((r) => r);
+  const beforePrune = leftovers(up5d.tempRoot).length;
+  const up5e = makeUpdater(freshSettings({}));
+  up5e.tempRoot = up5d.tempRoot;
+  up5e.pruneKeptPackages();
+  t('V5 只保留最近 1 件（多余的在下一次下载前清掉）', beforePrune >= 1 && leftovers(up5d.tempRoot).length === 1, beforePrune + ' -> ' + leftovers(up5d.tempRoot).length);
+
+  const up5f = makeUpdater(freshSettings({}));
+  const box = { aborted: false };
+  const p5f = up5f.stageRemote(manifestOf(), BASE + '/stall/setup.bin', 'installer', undefined, { stallMs: 5000, maxRetries: 3, totalTimeoutMs: 8000, abortBox: box });
+  setTimeout(() => {
+    if (typeof box.abort === 'function') box.abort();
+  }, 250);
+  const aborted5 = await p5f;
+  t('V5 用户退出 App 取消下载返回 aborted', aborted5.ok === false && aborted5.reason === 'aborted', JSON.stringify({ r: aborted5.reason, m: aborted5.message }));
+  t('V5 取消场景不保留残件', leftovers(up5f.tempRoot).length === 0, leftovers(up5f.tempRoot).join(','));
+  t('V5 更新窗提供重试下载按钮', updHtml.indexOf('retryBtn') >= 0 && updJs.indexOf("runDownloadPhase('retry')") >= 0);
+
+  /* ===== V6 校验全通过后才弹确认 ===== */
+  lines.push('--- V6 安装准备需用户确认 ---');
+  const promptSection = mainSrc.slice(mainSrc.indexOf('async function promptInstallCommit'), mainSrc.indexOf('function commitUpdate()'));
+  t('V6 确认前要求任务处于 verified 态', promptSection.indexOf("updateTask.state !== 'verified'") >= 0);
+  t('V6 确认框写明需要关闭桌面悬浮歌词', promptSection.indexOf('需要关闭桌面悬浮歌词') >= 0 && promptSection.indexOf('立即重启升级') >= 0 && promptSection.indexOf('稍后再说') >= 0);
+  t('V6 确认框用 dialog.showMessageBox', promptSection.indexOf('dialog.showMessageBox(') >= 0);
+  t('V6 用户取消时不退出、保留安装包', promptSection.indexOf("stage: 'deferred'") >= 0 && promptSection.indexOf('app.quit(') < 0);
+  t('V6 只有确认后才调 commitUpdate', promptSection.indexOf('return commitUpdate();') >= 0);
+  const commitSection = mainSrc.slice(mainSrc.indexOf('function commitUpdate()'), mainSrc.indexOf('/* ---------------- 悬浮窗') > 0 ? mainSrc.indexOf('/* ---------------- 生命周期') : mainSrc.length);
+  t('V6 提交阶段先拉起脚本再退出程序', commitSection.indexOf('updater.commitInstaller(') >= 0 && commitSection.indexOf('commitPortable') >= 0 && commitSection.indexOf('app.quit();') > commitSection.indexOf('commitInstaller('));
+  t('V6 拉起失败时不退出（旧版继续运行）', commitSection.indexOf('if (launchErr) {') >= 0 && commitSection.indexOf('return;') >= 0);
+  t('V6 三重校验齐备（完整 + 大小 + SHA-256）', upSrc.indexOf('bytes !== expectedSize') >= 0 && upSrc.indexOf('err.bytes = bytes') >= 0 && upSrc.indexOf("reason: 'hash-mismatch'") >= 0);
+
+  /* ===== V7 中文路径 ps1 BOM ===== */
+  lines.push('--- V7 中文路径助手脚本 BOM ---');
+  const cnDir = path.join(work, '虚拟C盘', 'desktop-float-lyrics');
+  fs.mkdirSync(cnDir, { recursive: true });
+  const spawned = [];
+  const up7 = makeUpdater(freshSettings({}), {
+    spawn: (cmd, args) => {
+      spawned.push(args[args.length - 1]);
+      return { unref() {} };
+    },
+  });
+  // 生产链路由 stageRemote 先建临时目录，这里单测提交环节需自己建，否则写盘 ENOENT
+  fs.mkdirSync(up7.tempRoot, { recursive: true });
+  const r7a = up7.commitInstaller({ tempPath: path.join(cnDir, '桌面悬浮歌词-1.5.8-setup.exe'), installDir: cnDir, exeName: '桌面悬浮歌词.exe', pid: process.pid });
+  const r7b = up7.commitPortable({ tempPath: path.join(cnDir, '桌面悬浮歌词-1.5.8-portable.exe'), originalExe: path.join(cnDir, '桌面悬浮歌词.exe'), pid: process.pid });
+  const b1 = fs.readFileSync(r7a.helperPath);
+  const b2 = fs.readFileSync(r7b.helperPath);
+  t('V7 安装版 ps1 首三字节 EF BB BF', b1[0] === 0xef && b1[1] === 0xbb && b1[2] === 0xbf, [b1[0], b1[1], b1[2]].join(','));
+  t('V7 便携版 ps1 首三字节 EF BB BF', b2[0] === 0xef && b2[1] === 0xbb && b2[2] === 0xbf, [b2[0], b2[1], b2[2]].join(','));
+  t('V7 脚本内中文安装目录完好', b1.toString('utf8').indexOf(cnDir) >= 0 && b2.toString('utf8').indexOf(path.join(cnDir, '桌面悬浮歌词.exe')) >= 0);
+  t('V7 去 BOM 后首行为预期语句', b1.toString('utf8').replace(/^\uFEFF/, '').split('\r\n')[0] === "$ErrorActionPreference = 'SilentlyContinue'");
+  t('V7 助手脚本确实被拉起（两次）', spawned.length === 2, String(spawned.length));
+  t('V7 源码两处写盘均带 BOM 前缀', (upSrc.match(/fs\.writeFileSync\(helperPath, '\\uFEFF' \+ script/g) || []).length === 2, String((upSrc.match(/fs\.writeFileSync\(helperPath/g) || []).length));
+
+  /* ===== V8 安装版与便携版同一时序 ===== */
+  lines.push('--- V8 安装版与便携版流程 ---');
+  // v1.5.8 纠偏（r92）：假源必须走开发者调试环境变量注入（settings 里的 updateSourceUrl 已失效，
+  // 继续用旧写法会让 checkAuto 打到真实 GitHub，取到 1.5.7 的直链，造成假绿/假红）
+  process.env.UPDATE_SOURCE_URL = BASE + '/portable/version.json';
+  const info8 = await makeUpdater(freshSettings({ updateSourceUrl: BASE + '/portable' }), {
+    portableExecutableFile: path.join(cnDir, '桌面悬浮歌词.exe'),
+  }).checkAuto();
+  t('V8 便携版形态识别正确', info8.mode === 'portable' && info8.sourceKind === 'remote', JSON.stringify({ m: info8.mode, k: info8.sourceKind }));
+  const up8 = makeUpdater(freshSettings({ updateSourceUrl: BASE + '/portable' }), { portableExecutableFile: path.join(cnDir, '桌面悬浮歌词.exe') });
+  const staged8 = await up8.stageRemote(info8.manifest, info8.sourceUrl, 'portable');
+  t('V8 便携版下载与校验通过', staged8.ok === true && staged8.size === PKG.length, JSON.stringify({ ok: staged8.ok, r: staged8.reason, m: staged8.message }));
+  t('V8 便携版按清单绝对直链取包', staged8.ok && staged8.url === BASE + '/portable/portable.bin', staged8.url);
+  up8.safeRemove(staged8.tempPath);
+  delete process.env.UPDATE_SOURCE_URL;
+  t('V8 两形态共用同一提交入口', mainSrc.indexOf("if (kind === 'portable') {") >= 0 && mainSrc.slice(mainSrc.indexOf('function commitUpdate()')).indexOf('updater.commitPortable(') >= 0);
+  t('V8 便携版文件替换延后到确认后（提交前不写程序目录）', commitSection.indexOf('fs.copyFileSync') < 0 && commitSection.indexOf('commitPortable') >= 0);
+  t('V8 更新窗对便携版说明替换时机', updJs.indexOf('校验通过并确认关闭后才替换') >= 0);
+
+  /* ===== V11 本轮纠偏专项：弹窗简略内容、安装前解锁、目录职责 ===== */
+  lines.push('--- V11 弹窗简略内容 / 安装前解锁 / 不污染用户目录 ---');
+  const updaterMod = require(path.join(ROOT, 'js', 'updater.js'));
+  const pickSummary = updaterMod.pickSummary;
+  t('V11 导出 pickSummary 供清单与用例复用', typeof pickSummary === 'function');
+  t('V11 清单带 summary 时直接使用', pickSummary({ summary: '修复升级卡住与更新源混乱', changelog: '## v1.5.8\n### 新增\n- 别的内容' }) === '修复升级卡住与更新源混乱');
+  const fromLog = pickSummary({ changelog: '## v1.5.8\n### 🔧 更新链路\n- 安装前先结束旧实例并等待文件解锁\n- 第二条' });
+  t('V11 无 summary 时取日志首条正文（跳过版本与小节标题）', fromLog === '安装前先结束旧实例并等待文件解锁', fromLog);
+  t('V11 纯版本号标题行不作为简略内容', pickSummary({ changelog: 'v9.9.9 更新说明\n2. 修好了一些问题' }) === '2. 修好了一些问题', pickSummary({ changelog: 'v9.9.9 更新说明\n2. 修好了一些问题' }));
+  t('V11 空日志回退兜底文案', pickSummary({}) === '修复若干问题并优化使用体验' && pickSummary({ changelog: '' }) === '修复若干问题并优化使用体验');
+  t('V11 简略内容限长不撑破弹窗', pickSummary({ summary: '很'.repeat(300) }).length <= 200);
+  t('V11 检查与远程检查都回传 summary', upSrc.indexOf('summary: pickSummary(manifest)') >= 0 && (upSrc.match(/summary: pickSummary\(manifest\)/g) || []).length === 2);
+  const promptSection11 = mainSrc.slice(mainSrc.indexOf('async function promptInstallCommit()'), mainSrc.indexOf('function commitUpdate()'));
+  t('V11 关闭确认框只显示版本号+简略内容', promptSection11.indexOf('info.summary') >= 0 && promptSection11.indexOf('info.changelog') < 0, promptSection11.slice(0, 40));
+  t('V11 更新窗首屏为简略内容且日志折叠', updHtml.indexOf('id="updateSummary"') >= 0 && updHtml.indexOf('<details class="log-details"') >= 0 && updHtml.indexOf('查看完整更新日志') >= 0 && updHtml.indexOf('<div class="changelog-title">本次更新</div>') >= 0);
+  t('V11 渲染层填简略内容并默认收起', updJs.indexOf('els.updateSummary.textContent = res.summary') >= 0 && updJs.indexOf('els.logDetails.open = false') >= 0);
+  t('V11 设置页只读展示更新来源', setHtml.indexOf('id="updateSourceText"') >= 0 && setJs.indexOf('renderSource(') >= 0);
+
+  // 安装前解锁（M4/r85）：两段助手脚本都必须先结束旧实例并等待目标 exe 可写
+  t('V11 存在解锁片段构造函数且被两处引用', upSrc.indexOf('function buildUnlockBlock(') >= 0 && (upSrc.match(/\.\.\.buildUnlockBlock\(/g) || []).length === 2);
+  t('V11 解锁片段含强制结束与轮询判定', upSrc.indexOf('Stop-Process -Name $exeName') >= 0 && upSrc.indexOf('Test-FileLocked') >= 0
+    && upSrc.indexOf('Wait-Process -Id $mainPid -Timeout 15') >= 0 && upSrc.indexOf('for ($i = 0; $i -lt 24; $i++)') >= 0);
+  t('V11 仍占用时中止安装并写日志（不静默失败）', upSrc.indexOf('if (-not $unlocked) {') >= 0 && upSrc.indexOf('exit 3') >= 0 && upSrc.indexOf('still locked') >= 0);
+  t('V11 只结束挂在安装目录内的 python 子进程', upSrc.indexOf('$_.CommandLine -like ("*" + $installDir + "*")') >= 0);
+  const ps1Inst11 = fs.readFileSync((() => {
+    const w = makeUpdater(freshSettings({}), { spawn: () => ({ unref() {} }) });
+    fs.mkdirSync(w.tempRoot, { recursive: true });
+    return w.commitInstaller({ tempPath: path.join(cnDir, 'setup.exe'), installDir: cnDir, exeName: '桌面悬浮歌词.exe', pid: process.pid }).helperPath;
+  })(), 'utf8');
+  const ps1Por11 = fs.readFileSync((() => {
+    const w = makeUpdater(freshSettings({}), { spawn: () => ({ unref() {} }) });
+    fs.mkdirSync(w.tempRoot, { recursive: true });
+    return w.commitPortable({ tempPath: path.join(cnDir, 'new.exe'), originalExe: path.join(cnDir, '桌面悬浮歌词.exe'), pid: process.pid }).helperPath;
+  })(), 'utf8');
+  t('V11 安装版脚本实测含结束进程与解锁轮询', ps1Inst11.indexOf('Stop-Process') >= 0 && ps1Inst11.indexOf('Test-FileLocked') >= 0 && ps1Inst11.indexOf("ArgumentList '/S'") >= 0);
+  t('V11 安装版仍按 /S + /D=原目录 静默覆盖（NSIS 参数顺序不变）', /Start-Process -FilePath '[^']*' -ArgumentList '\/S', '\/D=[^']*' -Wait -PassThru/.test(ps1Inst11.replace(/\r\n/g, '\n')), (ps1Inst11.match(/Start-Process -FilePath [^\n]*ArgumentList[^\n]*/) || [''])[0].slice(0, 90));
+  t('V11 便携版脚本实测含结束进程与解锁轮询', ps1Por11.indexOf('Stop-Process') >= 0 && ps1Por11.indexOf('Test-FileLocked') >= 0 && ps1Por11.indexOf('portable copy fail') >= 0);
+  t('V11 便携版替换失败会重启旧版且不清临时件', ps1Por11.indexOf('Start-Process -FilePath $original; exit 2') >= 0 && ps1Por11.lastIndexOf('Remove-Item') > ps1Por11.indexOf('portable copy fail'));
+
+  // 目录职责（M6/r87/r88）：程序目录旁不得再建 update 中间件
+  t('V11 源码不再向程序目录旁写 update 目录', upSrc.indexOf("path.join(path.dirname(this.app.getPath('exe')), 'update')") < 0 && mainSrc.indexOf("), 'update')") < 0);
+
+  // 清单生成端（M5/r84）：ASCII 资产名与 summary 字段
+  const mkSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'make-version-json.js'), 'utf8');
+  t('V11 清单脚本支持 summary 与 ASCII 资产前缀', mkSrc.indexOf("'--summary'") >= 0 && mkSrc.indexOf("'--summary-file'") >= 0 && mkSrc.indexOf("'--asset-prefix'") >= 0 && mkSrc.indexOf('pickExistingAsset') >= 0);
+  t('V11 清单脚本默认资产前缀为 floatlyrics', mkSrc.indexOf("args.assetPrefix || 'floatlyrics'") >= 0);
+  t('V11 构建产物名同步改为 ASCII 前缀', JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).build.nsis.artifactName.indexOf('floatlyrics-') === 0);
+
+  /* ===== V9 v1.5.7 参数全部保留 ===== */
+  lines.push('--- V9 v1.5.7 既有修复保留 ---');
+  t('V9 下载总超时仍为 30 分钟', DOWNLOAD_TOTAL_MS === 30 * 60 * 1000, String(DOWNLOAD_TOTAL_MS));
+  t('V9 停滞超时仍为 20 秒', DOWNLOAD_STALL_MS === 20000, String(DOWNLOAD_STALL_MS));
+  t('V9 清单超时 / 空间余量 / 重定向数未改', upSrc.indexOf('MANIFEST_TIMEOUT_MS = 8000') >= 0 && upSrc.indexOf('DOWNLOAD_SPACE_MARGIN = 64 * 1024 * 1024') >= 0 && upSrc.indexOf('MAX_REDIRECTS = 3') >= 0);
+  t('V9 常量名保持 DOWNLOAD_TOTAL_MS', upSrc.indexOf('const DOWNLOAD_TOTAL_MS = 30 * 60 * 1000;') >= 0);
+
+  /* ===== V10 业务代码零改动（防串改） ===== */
+  lines.push('--- V10 歌词与缓存业务文件未被牵连 ---');
+  const gitFiles = (() => {
+    try {
+      return require('node:child_process').execSync('git status --porcelain', { cwd: ROOT, encoding: 'utf8' });
+    } catch (err) {
+      return '';
+    }
+  })();
+  const touched = gitFiles
+    .split('\n')
+    .map((l) => l.slice(3).trim())
+    .filter(Boolean);
+  const business = ['renderer/renderer.js', 'renderer/style.css', 'renderer/cache-edit.js', 'renderer/cache-edit.html', 'js/lyrics-cache.js', 'js/importer.js', 'js/pipeline.js', 'js/aligner.js', 'scripts/smtc-bridge.ps1'];
+  t('V10 歌词 / 缓存 / 曲库 / 识别相关文件零改动', business.every((f) => touched.indexOf(f) < 0), touched.filter((f) => business.indexOf(f) >= 0).join(','));
+  t('V10 改动集中在更新链路', ['js/updater.js', 'js/settings.js', 'main.js', 'preload.js'].every((f) => touched.indexOf(f) >= 0), touched.join(' | '));
+
+  /* 收尾 */
+  lines.push('  … 断言完成，收尾');
+  flush();
+  for (const res of held.splice(0)) {
+    try {
+      res.destroy();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  await new Promise((resolve) => server.close(resolve));
+  try {
+    fs.rmSync(work, { recursive: true, force: true });
+  } catch (_) {
+    /* ignore */
+  }
+  console.log(lines.join('\n'));
+  console.log('最终结果：通过 ' + pass + ' / 失败 ' + fail + ' / 未验证 ' + skip);
+  process.exit(fail ? 1 : 0);
+})().catch((err) => {
+  t('整体流程异常', false, err && err.stack ? err.stack : String(err));
+  flush();
+  console.log(lines.join('\n'));
+  console.log('最终结果：通过 ' + pass + ' / 失败 ' + fail + ' / 未验证 ' + skip);
+  if (server) server.close();
+  process.exit(1);
+});

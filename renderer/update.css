@@ -302,3 +302,92 @@ body {
   opacity: 0.55;
   cursor: not-allowed;
 }
+
+/* v1.5.8：生效更新源标注（内置官方源 / 自定义远程 / 本地文件夹） */
+.source-badge {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.7);
+  background: rgba(127, 212, 255, 0.14);
+  border: 1px solid rgba(127, 212, 255, 0.32);
+}
+
+/* v1.5.8：下载阶段进度条（下载期间主程序不退出） */
+.progress {
+  margin-top: 10px;
+}
+
+.progress-bar {
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.progress-fill {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #5fe3c0, #5e9dff);
+  transition: width 0.2s ease;
+}
+
+.progress-text {
+  margin-top: 6px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.66);
+}
+
+/* v1.5.8 纠偏（r83）：首屏只展示「简略更新内容」，完整更新日志收进折叠区 */
+.summary-text {
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(95, 227, 192, 0.10);
+  border: 1px solid rgba(95, 227, 192, 0.26);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: rgba(255, 255, 255, 0.88);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.log-details {
+  margin: 0 0 4px;
+}
+
+.log-toggle {
+  cursor: pointer;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.56);
+  user-select: none;
+  list-style: none;
+}
+
+.log-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.log-toggle::before {
+  content: '▸ ';
+}
+
+.log-details[open] .log-toggle::before {
+  content: '▾ ';
+}
+
+.log-details[open] .log-toggle {
+  margin-bottom: 6px;
+  color: rgba(255, 255, 255, 0.74);
+}
+
+/* v1.5.8 纠偏（r83）：折叠展开后日志不再抢满剩余高度，避免把按钮区顶出窗口 */
+.log-details .changelog {
+  flex: 0 1 auto;
+  max-height: 140px;
+}
