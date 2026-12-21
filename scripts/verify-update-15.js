@@ -471,8 +471,15 @@ function leftovers(dir) {
   t('E 远程流程不涉及安装目录与程序文件（只写临时件）', remoteSection.indexOf('installDir') < 0 && remoteSection.indexOf('exeName') < 0 && upSrc.indexOf('fs.copyFileSync') >= 0);
   // v1.5.8：校验类失败保留临时件（只留最近 1 件），取消与未建文件的场景才清理
   t('E 失败保留件回传 keptPath', upSrc.indexOf('err.keptPath = destPath') >= 0 && upSrc.indexOf('keptPath: r.destPath') >= 0);
-  t('E 重试前清掉上一次残件', upSrc.indexOf('// 重试前删掉本次尝试的残件') >= 0 && upSrc.indexOf('this.safeRemove(r.destPath);') >= 0);
-  t('E 保留件清理函数存在且开始下载前调用', upSrc.indexOf('pruneKeptPackages()') >= 0 && upSrc.indexOf('this.pruneKeptPackages();') < upSrc.indexOf('this.downloadPackage('));
+  // v1.6.1：重试不再无条件删残件——可续传时保留同一路径并用 Range 续传，仅在无法续传（起点归 0）时删除
+  t('E 重试保留可续传残件（无法续传时才删除）', upSrc.indexOf('nextResumePoint') >= 0 && upSrc.indexOf('if (resumeFrom <= 0) this.safeRemove(destPath);') >= 0);
+  // v1.6.1：pruneKeptPackages 增加 keepPath 参数（保住本次要续传的残件），调用点仍在下载之前
+  t(
+    'E 保留件清理函数存在且开始下载前调用',
+    upSrc.indexOf('pruneKeptPackages(keepPath)') >= 0 &&
+      upSrc.indexOf('this.pruneKeptPackages(stablePath);') >= 0 &&
+      upSrc.indexOf('this.pruneKeptPackages(stablePath);') < upSrc.indexOf('this.downloadPackage(')
+  );
   t('E 三类失败文案齐备', upSrc.indexOf('网络停滞中断') >= 0 && upSrc.indexOf('文件大小校验不匹配') >= 0 && upSrc.indexOf('哈希校验失败') >= 0);
   t('E 清单校验沿用同一套必填字段', upSrc.indexOf('for (const key of REQUIRED_FIELDS)') >= 0);
   t('E IPC 暴露更新配置读写', mainSrc.indexOf("ipcMain.handle('settings:update-config'") >= 0 && preSrc.indexOf('getUpdateConfig()') >= 0 && preSrc.indexOf('setUpdateConfig(payload)') >= 0);

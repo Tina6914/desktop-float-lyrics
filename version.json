@@ -1,14 +1,14 @@
 {
-  "version": "1.6.0",
-  "summary": "修复升级静默失败：安装助手没跑起来时不再退出程序，改为提示「升级未完成」并给【打开安装包】，已校验的安装包会放到下载文件夹；装完复测版本号，下次启动核对升级结果；确认框改为「立即关闭并升级」。",
-  "changelog": "## v1.6.0\n\n### 🔧 修复：升级链路「静默失败」——助手没跑起来、装完没生效都不再无声无息\n\n- **背景**（1.5.9 真机现场）：安装包下载与三重校验全对，助手脚本也已写盘（1,861 B、BOM 在位、0 语法错），但 `spawnHelper` 拉起的 powershell 一行未执行——日志零行、安装目录零写入，程序却照常退出。用户看到的是「点了升级、程序关了、版本没变」，没有任何报错。\n- **助手启动需自证**：脚本首行写 `helper start pid=<pid> mode=installer|portable expected=<version>`，主进程 3 秒内每 150 ms 轮询该行，出现才算启动成功；`spawn` 同步异常、`child.on('error')`、提前非零退出三类直接判失败。`spawn` 返回进程句柄不再当作成功依据。\n- **拉不起就不退出**：`commitUpdate()` 改为等待回执；失败时不退出程序，更新窗报「升级未完成，旧版继续运行」，写明具体原因并给出【打开安装包】——把已通过校验的安装包复制到「下载」文件夹（规范命名 `桌面悬浮歌词-版本号-setup.exe`，同名同大小同哈希则跳过）并用资源管理器选中，退出程序后双击即可安装。只定位、不直接执行安装器（旧版占用时跑 NSIS 会失败）。\n- **装完复测版本**：安装版在 `/S` 静默安装后读目标 exe 的 `VersionInfo.FileVersion`，与清单版本归一为三段再比（规避 `1.6.0` 与 `1.6.0.0` 的差异），不符写 `install version mismatch` 并 `exit 4`；便携版替换后同样核对，失败则重启旧版保留可用。\n- **下次启动对上账**：点过升级就把意图（期望版本 / 安装包 / 日志 / 模式 / 时间）写进 `%TEMP%\\desktop-float-lyrics-update\\update-intent.json`（不往 userData 新增文件）。启动时核对：版本对上 → 清意图并删掉下载目录的兜底副本；对不上且在 10 分钟内 → 提示一次「升级未完成，当前仍为 x.y.z」；过期则静默清掉。\n- **文案**：确认框按钮「立即重启升级」→「立即关闭并升级」，并写明只关本程序、不重启电脑。\n\n### 保留\n\n- 更新源仍为内置官方 `releases/latest`，用户侧无配置入口；清单 25 秒超时 + 2 次重试不变（已定为最终策略，不再追加）。\n- 安装前解锁（结束同名实例、清理安装目录内 python、24×500 ms 锁轮询）、两处 ps1 的 UTF-8 BOM、下载 30 分钟总超时与 20 秒停滞、三重校验与保留件策略均未改动。\n- 歌词渲染、缓存、曲库、播放识别业务代码零改动。\n\n### 自测\n\n- 新增 `scripts/verify-update-160.js`（纯 Node，28 项）：`spawn` 四条路径（同步抛错 / error 事件 / 提前退出 / 正常回执）与超时判定、ps1 内容（回执首行、FileVersion 复测、`exit 4`、BOM、解锁片段）、intent 读写。\n- `scripts/verify-update-158.js` 153 项全通过；更新窗新增 `interrupted` 场景（19 项）验「升级未完成 + 打开安装包」的渲染，存量场景 `bad` 30 项、`trunc` 31 项、`latest` 22 项亦全通过。\n- 回归：`verify-update-15` 115、`verify-update` 30、`verify-layout` 13、`verify-ui-113` 10、`verify-close-14` 39、`verify-role-15` 145 全部通过；`verify-cache-flow` 36 通过 / 1 未验证（E5 实机拖进度条，历史遗留项）。",
-  "setupPath": "floatlyrics-1.6.0-setup.exe",
-  "fileSize": 78442426,
-  "sha256": "239e21172adf06a17fe45ad67c367836d50a1f5dee245aabfee13e2464dbade6",
+  "version": "1.6.1",
+  "summary": "慢网升级不再失败：断点续传按 Range 从已下字节继续，总时长按体积给足（78 MB 约 160 分钟）且每次有进展就把重试预算加一（最多 10 次），跨 App 重启也能接着下；失败态新增【复制下载链接】，可交给浏览器或下载器续传。",
+  "changelog": "## v1.6.1\n\n### 🐌 修复：慢网升级不再失败——断点续传 + 按体积给足时长\n\n- **背景**（真实慢网现场）：78.4 MB 的安装包在 21 KB/s 下 30 分钟只下到 48.8%，被固定 30 分钟总上限截断；重试又因没有 Range 请求头而从 0 重下，那 38.2 MB 全部作废。慢本身不是问题，「下到一半作废」才是。\n- **断点续传**：下载改为带 `Range: bytes=<已下>-` 续传，写流以追加方式落盘；`Content-Range` 起点与请求不一致时丢弃该响应重下，绝不把错位字节接到残件后面；服务端忽略 Range（返回 200）时自动截断重下，行为与 v1.6.0 等价；416 视为残件已到声明大小，直接进入校验。\n- **校验强度不变**：续传后增量哈希覆盖不到前半段，改为下载完成后整体重算 SHA-256 再与清单比对，坏包照样被挡住。\n- **总时长按体积给足**：由固定 30 分钟改为 `max(60min, 体积/8KB/s)`（78.4 MB 约 163 分钟），且每次续传尝试单独计时；停滞仍按 20 秒判定——无数据才是真失败。\n- **重试不再作废**：停滞 / 超时型失败放宽到 10 次，每次从断点前进；大小不符等仍按 3 次收口。\n- **跨 App 重启续传**：残件旁写 `*.part.json`（版本 + 声明大小 + 已下字节），重启后版本与大小对上就接着下；`pruneKeptPackages()` 不再清理本次要续传的件与 sidecar。\n- **复制下载链接**：失败态新增【复制下载链接】，把当前版本直链写进剪贴板，可丢进浏览器 / 下载器断点续传，不受本程序时长与重试次数约束（零成本兜底，不引入任何付费托管）。\n- **界面文案**：失败态显示「已下载 X，点【重试下载】会从断点继续」；续传开始与重试中分别提示「从断点继续」。\n\n### 保留\n\n- 更新源仍为内置官方 `releases/latest`，用户侧无配置入口；清单 25 秒超时 + 2 次重试不变。\n- 安装前解锁、两处 ps1 的 UTF-8 BOM、三重校验、v1.6.0 的助手自证与版本复测、升级意图对账均未改动。\n- 歌词渲染、缓存、曲库、播放识别业务代码零改动。\n\n### 自测\n\n- 新增 `scripts/verify-update-161.js`（纯 Node，32 项）：首轮断流后带 Range 续传、服务端忽略 Range 时降级重下、416 归一到 already-complete、残件已达/超过声明大小时不续传、总时长按体积推算、停滞重试、跨 App 重启续传（sidecar 命中与版本不符）、进度连续性。\n- `scripts/verify-update-158.js` 153 项、`verify-update-160.js` 28 项、`verify-update-15.js` 115 项、`verify-update` 30 项全部通过。\n- 更新窗四场景 `bad` 30 / `trunc` 31 / `latest` 22 / `interrupted` 19 全通过；`verify-layout` 13、`verify-ui-113` 10、`verify-close-14` 39、`verify-role-15` 145 全通过；`verify-cache-flow` 36 通过 / 1 未验证（E5 实机拖进度条，历史遗留项）。\n- 用例侧同步（行为变更所致，非产品回退）：158 的 V4 段假源改走 `UPDATE_SOURCE_URL` 调试环境变量注入、V10 的 git 命令补 `core.quotepath=false`（否则中文文档被判越界）；update-15 两条「重试前删残件」断言按续传语义改写。",
+  "setupPath": "floatlyrics-1.6.1-setup.exe",
+  "fileSize": 78446310,
+  "sha256": "37f8456c081d2a45bbeebf49061971c3acf2f9ccfcfa4782d5bb0fee8cd106b1",
+  "portablePath": "floatlyrics-1.6.1-portable.exe",
+  "portableSize": 78226875,
+  "portableSha256": "61e7d5ba01ca4d5e83e8f3aec5fa63a13e914ce76dc953d527de4b653d0056f2",
   "notifyOnMismatch": true,
-  "downloadUrl": "https://github.com/Tina6914/desktop-float-lyrics/releases/download/v1.6.0/floatlyrics-1.6.0-setup.exe",
-  "portablePath": "floatlyrics-1.6.0-portable.exe",
-  "portableSize": 78223305,
-  "portableSha256": "54728e1ca4499a12e0fb2f4348bff102ddeea0f36d6b9629e9c9e93d09aed25c",
-  "portableDownloadUrl": "https://github.com/Tina6914/desktop-float-lyrics/releases/download/v1.6.0/floatlyrics-1.6.0-portable.exe"
+  "downloadUrl": "https://github.com/Tina6914/desktop-float-lyrics/releases/download/v1.6.1/floatlyrics-1.6.1-setup.exe",
+  "portableDownloadUrl": "https://github.com/Tina6914/desktop-float-lyrics/releases/download/v1.6.1/floatlyrics-1.6.1-portable.exe"
 }

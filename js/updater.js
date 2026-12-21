@@ -101,14 +101,19 @@ const MANIFEST_RETRY_DELAY_MS = 1200;
 const MANIFEST_RETRYABLE_REASONS = ['remote-timeout', 'remote-dns', 'remote-refused', 'remote-aborted', 'remote-network'];
 // v1.5.8：停滞超时与总超时沿用 v1.5.7 取值，一字未动（用户明确要求保留）
 const DOWNLOAD_STALL_MS = 20000;
-// v1.5.7：总超时 10 分钟 → 30 分钟。实测本机到 GitHub 资产均速约 0.04 MB/s，
-// 78 MB 量级的安装包在 10 分钟内必然 stall-free 但总时长耗尽（stageRemote 返回 timeout）。
-// 停滞超时保持 20 秒不变：无数据仍按原策略立即失败，v1.5.8 起改为保留临时件并自动重试。
+// v1.6.1：慢网不失败。总时长不再按固定 30 分钟硬砍——78 MB 在 21 KB/s 下需 62 分钟，
+// 固定上限必然在半途截断（1.6.0 实测在 48.8% 处被砍）。改为按体积给足：下限 60 分钟，
+// 并按 8 KB/s 这一「最差但可持续」的速度推算，且每次续传尝试单独计时。
+// 停滞 20 秒仍立即判定并重试——无数据才是真失败，慢不是。
+const DOWNLOAD_MIN_BYTES_PER_SEC = 8 * 1024;
+const DOWNLOAD_MIN_TOTAL_MS = 60 * 60 * 1000;
 const DOWNLOAD_TOTAL_MS = 30 * 60 * 1000;
 const DOWNLOAD_SPACE_MARGIN = 64 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 /* v1.5.8 新增：停滞 / 大小不符自动重试，失败件只保留最近 1 件 */
 const DOWNLOAD_MAX_RETRIES = 3;
+/* v1.6.1：续传型失败（停滞）放宽到 10 次——每次重试都从断点前进，不再从 0 重下 */
+const DOWNLOAD_RESUME_MAX_RETRIES = 10;
 const DOWNLOAD_RETRY_DELAY_MS = 1500;
 const KEEP_FAILED_PACKAGES = 1;
 
@@ -130,6 +135,18 @@ function makeError(code, message) {
   const err = new Error(message || String(code));
   err.code = String(code);
   return err;
+}
+
+/**
+ * v1.6.1：按体积推算「本次下载尝试」的总时长上限。
+ * 只要还在持续收到数据就不该被判超时——慢网用户宁可多等，也不能下到一半作废。
+ * 下限 60 分钟；78,442,426 B 按 8 KB/s 推算约 163 分钟。
+ */
+function resolveTotalTimeout(sizeBytes) {
+  const size = Number(sizeBytes) > 0 ? Number(sizeBytes) : 0;
+  if (!size) return DOWNLOAD_MIN_TOTAL_MS;
+  const bySpeed = Math.ceil((size / DOWNLOAD_MIN_BYTES_PER_SEC) * 1000);
+  return Math.max(DOWNLOAD_MIN_TOTAL_MS, bySpeed);
 }
 
 /** 是否为 http(s) 绝对地址 */
@@ -256,7 +273,14 @@ function describeDownloadFailure(code, err, expectedSize, attempts) {
     return '网络停滞中断：连续 ' + Math.round(DOWNLOAD_STALL_MS / 1000) + ' 秒无数据流' + retried;
   }
   if (code === 'timeout') {
-    return '下载超时：累计耗时超过 ' + Math.round(DOWNLOAD_TOTAL_MS / 60000) + ' 分钟上限' + retried;
+    // v1.6.1：上限已按体积动态给出，文案不再写死 30 分钟，并说明会从断点继续
+    return '下载超时：本次尝试超过按体积估算的总时长上限' + retried + '（下次重试从断点继续，已下部分不会作废）';
+  }
+  if (code === 'already-complete') {
+    return '断点文件已到达清单声明的大小，正在做完整性校验';
+  }
+  if (code === 'range-mismatch') {
+    return '服务器返回的续传区间与请求不一致，已自动从头重新下载' + retried;
   }
   if (code === 'size-mismatch') {
     const got = err && Number.isFinite(Number(err.bytes)) ? Number(err.bytes) : 0;
@@ -689,14 +713,18 @@ class Updater {
     if (this._downloadFile) return this._downloadFile(url, destPath, options);
     const opts = options || {};
     const expectedSize = Number(opts.expectedSize) > 0 ? Number(opts.expectedSize) : 0;
+    // v1.6.1：断点续传起点（已落盘字节数）。>0 时以 Range 请求续传、写流改为追加
+    const resumeFrom = Number(opts.resumeFrom) > 0 ? Math.floor(Number(opts.resumeFrom)) : 0;
     const stallMs = Number(opts.stallMs) > 0 ? Number(opts.stallMs) : DOWNLOAD_STALL_MS;
-    const totalMs = Number(opts.totalTimeoutMs) > 0 ? Number(opts.totalTimeoutMs) : DOWNLOAD_TOTAL_MS;
+    // v1.6.1：总时长按体积给足（未显式传入时用体积推算，0 体积回落到 60 分钟下限）
+    const totalMs = Number(opts.totalTimeoutMs) > 0 ? Number(opts.totalTimeoutMs) : resolveTotalTimeout(expectedSize);
     const startLeft = Number.isFinite(Number(opts.redirects)) && Number(opts.redirects) >= 0 ? Number(opts.redirects) : MAX_REDIRECTS;
     const keepPartial = opts.keepPartial !== false;
     return new Promise((resolve, reject) => {
-      const hash = crypto.createHash('sha256');
       let settled = false;
-      let bytes = 0;
+      // v1.6.1：bytes 以断点基数起算，进度条因此连续；SHA-256 改为下完后整体重算（见 finish），
+      // 续传时增量哈希覆盖不到前半段，不重算就保不住校验强度。
+      let bytes = resumeFrom;
       let req = null;
       let out = null;
       let totalTimer = null;
@@ -763,16 +791,39 @@ class Updater {
             go(next, left - 1);
             return;
           }
-          if (code !== 200) {
+          // v1.6.1：续传语义——206 必须落在请求的起点上；200 说明服务端不支持 Range，只能从头写
+          if (code === 416) {
+            res.resume();
+            fail(makeError('already-complete', '断点已到文件末尾'));
+            return;
+          }
+          if (code !== 200 && code !== 206) {
             res.resume();
             fail(makeError('http-' + code, 'HTTP ' + code));
             return;
           }
-          out = fs.createWriteStream(destPath);
+          let append = false;
+          if (code === 206) {
+            const cr = String((res.headers && res.headers['content-range']) || '');
+            const startAt = /bytes\s+(\d+)-/.exec(cr);
+            const start = startAt ? Number(startAt[1]) : -1;
+            if (resumeFrom <= 0 || start < 0 || start !== resumeFrom) {
+              // 起点与请求不一致：丢弃本次响应重下，绝不把错位字节接到残件后面
+              res.resume();
+              fail(makeError('range-mismatch', '断点起点与请求不一致'));
+              return;
+            }
+            append = true;
+            bytes = resumeFrom;
+          } else if (resumeFrom > 0) {
+            // 服务端忽略 Range：截断残件从 0 重写，行为与 v1.6.0 完全等价
+            bytes = 0;
+            try { fs.truncateSync(destPath, 0); } catch (_) { /* ignore */ }
+          }
+          out = fs.createWriteStream(destPath, { flags: append ? 'a' : 'w' });
           out.on('error', (err) => fail(err));
           res.on('data', (chunk) => {
             bytes += chunk.length;
-            hash.update(chunk);
             kickStall();
             if (typeof opts.onProgress === 'function') {
               try { opts.onProgress(bytes); } catch (_) { /* ignore */ }
@@ -799,7 +850,8 @@ class Updater {
             }
             settled = true;
             clearTimers();
-            resolve({ size: bytes, sha256: hash.digest('hex'), destPath });
+            // v1.6.1：续传后的文件由整体重算兜底，增量哈希无法覆盖前半段
+            resolve({ size: bytes, sha256: sha256File(destPath), destPath });
           };
           res.on('end', () => {
             if (settled) return;
@@ -808,6 +860,8 @@ class Updater {
           });
         };
         const headers = { 'User-Agent': 'desktop-float-lyrics' };
+        // v1.6.1：断点续传请求头。服务端不支持 Range 时按 200 处理并自动从头重下
+        if (resumeFrom > 0) headers.Range = 'bytes=' + resumeFrom + '-';
         const tr = pickTransport(target);
         if (tr.kind === 'net') {
           // net 通道没有 socket 级 timeout 可用，停滞判定完全靠上面的 kickStall 定时器
@@ -884,6 +938,8 @@ class Updater {
     return this.readManifestRemote(manifestUrl).then((res) => {
       if (!res.ok) return Object.assign({ ok: false }, base, { reason: res.reason, message: res.message });
       const manifest = res.manifest;
+      // v1.6.1：留一份最近清单，供界面【复制下载链接】取当前版本的下载地址
+      this.lastManifest = manifest;
       const latestVersion = String(manifest.version).trim();
       const cmp = compareVersions(latestVersion, currentVersion);
       const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
@@ -915,6 +971,43 @@ class Updater {
     return Promise.resolve(this.check(src.dir));
   }
 
+  /**
+   * v1.6.1：把当前清单里的安装包下载地址交给界面（【复制下载链接】手动兜底）——慢网用户可把
+   * 链接丢进浏览器 / 下载器续传，不受本程序总时长与重试次数约束。取不到清单时返回空串。
+   */
+  getDownloadUrl(kind) {
+    const m = this.lastManifest;
+    if (!m || typeof m !== 'object') return '';
+    const isPortable = kind === 'portable';
+    const direct = String((isPortable ? m.portableDownloadUrl : m.downloadUrl) || '').trim();
+    const ref = direct || (isPortable ? m.portablePath || m.setupPath : m.setupPath);
+    const url = resolvePackageUrl(this.resolveManifestUrl(), ref);
+    return url || direct || '';
+  }
+
+  /** v1.6.1：读取断点 sidecar，判定残件能否接着下（版本与声明大小都对上才算数） */
+  readResumePoint(destPath, version, expectedSize) {
+    const size = Number(expectedSize) > 0 ? Number(expectedSize) : 0;
+    if (!size) return 0;
+    let meta = null;
+    try {
+      meta = JSON.parse(fs.readFileSync(destPath + '.part.json', 'utf8'));
+    } catch (_) {
+      return 0;
+    }
+    if (!meta || typeof meta !== 'object') return 0;
+    if (String(meta.version || '') !== String(version || '')) return 0;
+    if (Number(meta.expectedSize) !== size) return 0;
+    let bytes = 0;
+    try {
+      bytes = fs.statSync(destPath).size;
+    } catch (_) {
+      return 0;
+    }
+    if (!(bytes > 0) || bytes >= size) return 0;
+    return bytes;
+  }
+
   /** 下载前磁盘空间预检；取不到统计信息时跳过，不阻断正常流程 */
   assertFreeSpace(needBytes) {
     const need = Number(needBytes) > 0 ? Number(needBytes) : 0;
@@ -938,17 +1031,22 @@ class Updater {
    * 开始新下载前调用，既满足「校验失败保留临时文件」，又不会让临时目录无限膨胀。
    * 助手脚本 .ps1 不在清理范围（命名同样带 dfl- 前缀，按扩展名排除）。
    */
-  pruneKeptPackages() {
+  pruneKeptPackages(keepPath) {
     let names;
     try {
       names = fs.readdirSync(this.tempRoot);
     } catch (_) {
       return [];
     }
-    const pkgs = names.filter((n) => {
-      if (/\.ps1$/i.test(n)) return false;
-      return PACKAGE_PREFIXES.some((p) => n.indexOf(p) === 0);
-    });
+    const keep = keepPath ? path.resolve(keepPath) : '';
+    const pkgs = names
+      .filter((n) => {
+        if (/\.ps1$/i.test(n)) return false;
+        // v1.6.1：断点 sidecar 不是包体，不能被当作临时件清掉
+        if (/\.part\.json$/i.test(n)) return false;
+        return PACKAGE_PREFIXES.some((p) => n.indexOf(p) === 0);
+      })
+      .filter((n) => !keep || path.resolve(path.join(this.tempRoot, n)) !== keep);
     if (pkgs.length <= KEEP_FAILED_PACKAGES) return [];
     const sorted = pkgs.slice().sort((a, b) => packageStamp(this.tempRoot, b) - packageStamp(this.tempRoot, a));
     const removed = [];
@@ -964,37 +1062,90 @@ class Updater {
   }
 
   /**
-   * v1.5.8：带自动重试的下载安装包。
-   * 自动重试只针对「停滞」与「文件大小不匹配」（用户裁定的两类），最多 maxRetries 次；
-   * 每次尝试换新临时件名，避免复用脏件；用户取消（opts.abortBox.abort()）立即终止且不保留残件。
+   * v1.6.1：带断点续传的下载。
+   * 与 v1.6.0 的差别：整个会话复用同一个临时件路径（不再每次尝试换名），失败后下一次尝试
+   * 带上 Range 从已落盘字节续传；只有无法续传的情形（残件超过声明大小、续传区间错位）才
+   * 丢弃重下。停滞 / 超时型失败放宽到 DOWNLOAD_RESUME_MAX_RETRIES 次——每次重试都在前进，
+   * 慢网因此不会「下到一半作废」。
    */
   downloadPackage(url, kind, fileName, expectedSize, onProgress, opts) {
     const o = opts || {};
-    const maxRetries = Number.isFinite(Number(o.maxRetries)) && Number(o.maxRetries) >= 0 ? Number(o.maxRetries) : DOWNLOAD_MAX_RETRIES;
-    const base = Date.now();
+    const rawMaxRetries = Number(o.maxRetries);
+    const explicitRetries = Number.isFinite(rawMaxRetries) && rawMaxRetries >= 0;
+    const maxRetries = explicitRetries ? rawMaxRetries : DOWNLOAD_MAX_RETRIES;
+    // v1.6.1：未显式指定重试次数时，可续传类失败用放宽后的 10 次；
+    // 显式传参（含 0 = 不重试）一律尊重，既有用例与调用方的意图不被改写。
+    const resumeMaxRetries = explicitRetries ? maxRetries : DOWNLOAD_RESUME_MAX_RETRIES;
+    const size = Number.isFinite(Number(expectedSize)) && Number(expectedSize) > 0 ? Number(expectedSize) : 0;
+    // v1.6.1：固定名（不掺时间戳），跨 App 重启才能认回同一个残件继续下
+    const destPath = path.join(this.tempRoot, `dfl-${kind}-${fileName}`);
     let attempt = 0;
+    // v1.6.1：重试预算。基础为 maxRetries，每次「有进展」加 1，上限 resumeMaxRetries（默认 10）
+    let budget = maxRetries;
+    let resumeFrom = Number(o.resumeFrom) > 0 ? Math.floor(Number(o.resumeFrom)) : 0;
+    let lastSidecarAt = 0;
 
-    const once = () => {
-      const destPath = path.join(this.tempRoot, `dfl-${kind}-${base + attempt}-${fileName}`);
-      return this.downloadFile(url, destPath, {
-        expectedSize: Number.isFinite(expectedSize) && expectedSize > 0 ? expectedSize : 0,
+    const readSize = () => {
+      try {
+        return fs.statSync(destPath).size;
+      } catch (_) {
+        return 0;
+      }
+    };
+    // 断点信息落盘（sidecar）：2 秒节流，只在「残件小于声明大小」时写，供跨 App 重启续传
+    const saveSidecar = () => {
+      const now = Date.now();
+      if (now - lastSidecarAt < 2000) return;
+      lastSidecarAt = now;
+      const bytesNow = readSize();
+      if (!(bytesNow > 0) || (size > 0 && bytesNow >= size)) return;
+      try {
+        fs.writeFileSync(
+          destPath + '.part.json',
+          JSON.stringify({
+            version: String(o.version || ''),
+            expectedSize: size,
+            bytes: bytesNow,
+            fileName,
+            updatedAt: new Date().toISOString(),
+          }),
+          'utf8'
+        );
+      } catch (_) {
+        /* ignore */
+      }
+    };
+
+    const once = () =>
+      this.downloadFile(url, destPath, {
+        expectedSize: size,
         stallMs: o.stallMs,
-        totalTimeoutMs: o.totalTimeoutMs,
+        totalTimeoutMs: resolveTotalTimeout(size),
         keepPartial: true,
+        resumeFrom,
         abortBox: o.abortBox,
         onProgress:
           typeof onProgress === 'function'
             ? (loaded) => {
+                saveSidecar();
                 try {
-                  onProgress({ loaded, total: Number.isFinite(expectedSize) ? expectedSize : 0, fileName, attempt, maxRetries });
+                  onProgress({ loaded, total: size, fileName, attempt, maxRetries });
                 } catch (_) {
                   /* ignore */
                 }
               }
-            : null,
+            : () => saveSidecar(),
       })
         .then((res) => ({ ok: true, res, destPath, attempt }))
         .catch((err) => ({ ok: false, err, destPath, attempt }));
+
+    // 失败后确定下一次的起点：以实际落盘字节为准，残件过大或区间错位则从头来
+    const nextResumePoint = (code) => {
+      const bytesNow = readSize();
+      if (size > 0 && bytesNow >= size) return 0;
+      if (bytesNow <= 0) return 0;
+      if (code === 'range-mismatch') return 0;
+      return bytesNow;
     };
 
     const runNext = () =>
@@ -1002,29 +1153,55 @@ class Updater {
         if (r.ok) return r;
         const code = r.err && r.err.code ? String(r.err.code) : 'network';
         if (code === 'aborted') return r;
-        const retryable = code === 'stalled' || code === 'size-mismatch';
-        if (retryable && attempt < maxRetries) {
-          // 重试前删掉本次尝试的残件，确保最终只保留「最后一次失败」那一个文件
-          this.safeRemove(r.destPath);
-          attempt += 1;
-          if (typeof onProgress === 'function') {
-            try {
-              onProgress({
-                stage: 'retry',
-                attempt,
-                maxRetries,
-                reason: code,
-                loaded: 0,
-                total: Number.isFinite(expectedSize) ? expectedSize : 0,
-                fileName,
-              });
-            } catch (_) {
-              /* ignore */
-            }
+        // 416：残件已到声明大小，交给上层做大小与 SHA-256 校验，不再重复下载
+        if (code === 'already-complete') {
+          const bytesNow = readSize();
+          if (size > 0 && bytesNow === size) {
+            return { ok: true, res: { size: bytesNow, sha256: sha256File(destPath), destPath }, destPath, attempt };
           }
-          return delay(DOWNLOAD_RETRY_DELAY_MS).then(runNext);
         }
-        return r;
+        // v1.6.1：网络中断类同样可续传重试——慢网在真实链路上就是「连续几秒没数据然后连接被重置」，
+        // 不把 ECONNRESET / EPIPE / Electron net::ERR_* 纳进来，等于「断一次就失败」。
+        const netCut =
+          code === 'network' ||
+          /^(ECONNRESET|ECONNABORTED|EPIPE|ETIMEDOUT|ENETDOWN|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN)$/.test(code) ||
+          /net::ERR_(CONNECTION_RESET|CONNECTION_CLOSED|NETWORK_IO_FAILED|NETWORK_CHANGED|TIMED_OUT|SOCKET_TIMEOUT)/.test(
+            String((r.err && r.err.message) || '')
+          );
+        const retryable =
+          code === 'stalled' || code === 'size-mismatch' || code === 'range-mismatch' || code === 'timeout' || netCut;
+        if (!retryable) return r;
+        // v1.6.1：「中途断开」与停滞本质相同（残件还能续），一律放宽到 10 次；
+        // 只有残件已超过声明大小（重复下载也不会变好）与续传区间错位仍按 3 次收口。
+        const bytesNow = readSize();
+        // 本次尝试实际收到的字节（含尚未落盘的缓冲，见 downloadFile 的 err.bytes）
+        const received = Number(r.err && r.err.bytes) || 0;
+        const overSized = code === 'size-mismatch' && size > 0 && bytesNow > size;
+        const resumable = code === 'stalled' || code === 'timeout' || code === 'size-mismatch' || netCut;
+        // v1.6.1：重试预算随「有进展」增长——推进一次就多给一次机会（上限 10），原地打转仍按 3 次收口。
+        // 这样慢网连续抖动也能续完，而服务器真的不回数据时不会白等 10 轮。
+        const progressed = received > resumeFrom || bytesNow > resumeFrom;
+        if (!overSized && progressed && budget < resumeMaxRetries) budget += 1;
+        if (attempt >= budget) return r;
+        resumeFrom = nextResumePoint(code);
+        if (resumeFrom <= 0) this.safeRemove(destPath);
+        attempt += 1;
+        if (typeof onProgress === 'function') {
+          try {
+            onProgress({
+              stage: 'retry',
+              attempt,
+              maxRetries: budget,
+              reason: code,
+              loaded: resumeFrom,
+              total: size,
+              fileName,
+            });
+          } catch (_) {
+            /* ignore */
+          }
+        }
+        return delay(DOWNLOAD_RETRY_DELAY_MS).then(runNext);
       });
 
     return runNext();
@@ -1060,16 +1237,30 @@ class Updater {
     return Promise.resolve()
       .then(() => {
         this._ensureDir(this.tempRoot);
-        // 只保留最近 1 件失败包：开始新下载前清掉此前留下的件
-        this.pruneKeptPackages();
-        this.assertFreeSpace(expectedSize);
+        // v1.6.1：先认回同一个残件（跨 App 重启也能续），再清理其它临时件
+        const stablePath = path.join(this.tempRoot, `dfl-${kind}-${fileName}`);
+        const version = String(manifest.version || '');
+        const resumeFrom = this.readResumePoint(stablePath, version, expectedSize);
+        this.pruneKeptPackages(stablePath);
+        // 只申请「还差的那部分」空间，残件已占的字节不再重复计算
+        this.assertFreeSpace(Math.max(0, expectedSize - resumeFrom));
+        if (resumeFrom > 0 && typeof onProgress === 'function') {
+          try {
+            onProgress({ stage: 'resume', loaded: resumeFrom, total: expectedSize, fileName, attempt: 0, maxRetries: 0 });
+          } catch (_) {
+            /* ignore */
+          }
+        }
+        return { version, resumeFrom };
       })
-      .then(() =>
+      .then((ctx) =>
         this.downloadPackage(url, kind, fileName, expectedSize, onProgress, {
           maxRetries: o.maxRetries,
           stallMs: o.stallMs,
           totalTimeoutMs: o.totalTimeoutMs,
           abortBox: o.abortBox,
+          resumeFrom: ctx.resumeFrom,
+          version: ctx.version,
         })
       )
       .then((r) => {
@@ -1084,12 +1275,16 @@ class Updater {
             reason: code,
             message: describeDownloadFailure(code, r.err, expectedSize, attempts),
             attempts,
+            // v1.6.1：回传已落盘字节，界面据此说明「重试将从断点继续」
+            loadedBytes: Number(r.err && r.err.bytes) || 0,
             // 校验失败不静默删除：把保留件路径回给调用方与界面
             keptPath: (r.err && r.err.keptPath) || (code === 'stalled' || code === 'size-mismatch' ? r.destPath : ''),
             fileName,
             url,
           };
         }
+        // v1.6.1：完整下完就把断点信息抹掉，不留无效 sidecar
+        this.safeRemove(r.destPath + '.part.json');
         const res = r.res;
         // 完整下载 + 大小校验已在 downloadFile 内收口，这里做第三重校验：SHA-256
         if (expectedSha && String(res.sha256).toLowerCase() !== expectedSha.toLowerCase()) {
@@ -1470,6 +1665,11 @@ module.exports = {
   KEEP_FAILED_PACKAGES,
   DOWNLOAD_STALL_MS,
   DOWNLOAD_TOTAL_MS,
+  // v1.6.1：按体积给足总时长 + 续传重试次数（供自测用例复用）
+  DOWNLOAD_MIN_BYTES_PER_SEC,
+  DOWNLOAD_MIN_TOTAL_MS,
+  DOWNLOAD_RESUME_MAX_RETRIES,
+  resolveTotalTimeout,
   describeDownloadFailure,
   classifyFetchError,
   // v1.6.0：助手启动回执与升级意图（供自测用例复用）

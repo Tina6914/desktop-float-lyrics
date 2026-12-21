@@ -200,6 +200,10 @@ contextBridge.exposeInMainWorld('lyricsAPI', {
     openInstaller() {
       return ipcRenderer.invoke('update:open-installer');
     },
+    // v1.6.1：慢网兜底——复制当前版本的下载地址（可丢进浏览器 / 下载器续传）
+    copyDownloadUrl() {
+      return ipcRenderer.invoke('update:copy-download-url');
+    },
     // v1.5.8 纠偏（r92）：chooseSource（选本地更新源目录）已随该能力移除
     // 下载与安装准备阶段的状态推送（进度 / 校验结果 / 失败原因）
     onStatus(callback) {

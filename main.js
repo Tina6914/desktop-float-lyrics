@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, Tray, Menu, nativeImage, screen, ipcMain, shell, dialog } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, screen, ipcMain, shell, dialog, clipboard } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
@@ -1546,6 +1546,25 @@ if (!gotLock) {
 
   // v1.6.0：升级未完成时的手动兜底——把通过校验的安装包放到「下载」文件夹并选中
   ipcMain.handle('update:open-installer', async () => revealInstallerForManualInstall());
+
+  // v1.6.1：慢网兜底——把当前版本的下载地址复制到剪贴板，用户可丢进浏览器 / 下载器续传，
+  // 不受本程序总时长与重试次数约束。地址取最近一次清单里的直链，不额外发请求。
+  ipcMain.handle('update:copy-download-url', () => {
+    if (!updater) return { ok: false, reason: 'not-ready', message: '更新服务未就绪' };
+    const url = updater.getDownloadUrl(updateTask && updateTask.kind ? updateTask.kind : 'setup');
+    if (!url) return { ok: false, reason: 'no-url', message: '当前没有可复制的下载地址，请先检查更新' };
+    try {
+      clipboard.writeText(url);
+      return { ok: true, url };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'clipboard-failed',
+        message: '写入剪贴板失败：' + (err && err.message ? err.message : String(err)),
+        url,
+      };
+    }
+  });
 
   // v1.4：读取 / 写入「关闭窗口行为」。不传 value 即读取；写入时由 SettingsStore 归一化非法值
   ipcMain.handle('settings:close-action', (_event, value) => {

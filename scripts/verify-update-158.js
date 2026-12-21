@@ -302,7 +302,10 @@ function leftovers(dir) {
   t('V4 更新窗显示进度条与「可继续使用软件」文案', updHtml.indexOf('progressWrap') >= 0 && updJs.indexOf('可继续使用软件') >= 0 && updJs.indexOf('renderProgress') >= 0);
   // 行为层：下载一个真实文件，确认全程只写临时目录、没调用任何提交入口
   const commitCalls = [];
-  const up4 = makeUpdater(freshSettings({ updateSourceUrl: BASE + '/good' }), {
+  // v1.6.1：与 V8 同一纠偏——settings 里的 updateSourceUrl 已失效，假源必须走调试环境变量注入，
+  // 否则 checkAuto 会打到真实 GitHub（断网/慢网时本段会空等 25 秒 × 3 次重试才返回）
+  process.env.UPDATE_SOURCE_URL = BASE + '/good/version.json';
+  const up4 = makeUpdater(freshSettings({}), {
     spawn: () => {
       commitCalls.push('spawn');
       return { unref() {} };
@@ -313,6 +316,7 @@ function leftovers(dir) {
   t('V4 下载阶段成功且未触发任何进程拉起', staged4.ok === true && commitCalls.length === 0, JSON.stringify({ ok: staged4.ok, calls: commitCalls.length }));
   t('V4 下载件只落在临时目录内', staged4.ok && staged4.tempPath.indexOf(up4.tempRoot) === 0, staged4.tempPath);
   up4.safeRemove(staged4.tempPath);
+  delete process.env.UPDATE_SOURCE_URL;
 
   /* ===== V5 重试与保留临时包 ===== */
   lines.push('--- V5 下载异常重试与保留临时件 ---');
@@ -601,7 +605,9 @@ function leftovers(dir) {
   lines.push('--- V10 歌词与缓存业务文件未被牵连 ---');
   const gitFiles = (() => {
     try {
-      return require('node:child_process').execSync('git status --porcelain', { cwd: ROOT, encoding: 'utf8' });
+      // v1.6.1：加 core.quotepath=false，否则中文文件名被转义成 \345\274\200 形式，
+// 下面的白名单按中文前缀判断会全部失配（本版新增的中文文档因此被判越界）
+      return require('node:child_process').execSync('git -c core.quotepath=false status --porcelain', { cwd: ROOT, encoding: 'utf8' });
     } catch (err) {
       return '';
     }
@@ -615,7 +621,7 @@ function leftovers(dir) {
   // 口径改为白名单：上一版（1.5.8）的 updater/settings/main/preload 已提交，工作区不再包含它们；
   // 再要求「四个文件都出现在改动清单」会把正常的补丁版判成失败。改为「改动只能落在允许范围内」。
   const ALLOW_PREFIX = ['renderer/update.', 'renderer/settings.', 'js/updater.js', 'js/settings.js', 'main.js', 'preload.js',
-    'package.json', 'CHANGELOG.md', 'version.json', 'scripts/', '.gitignore', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md'];
+    'package.json', 'CHANGELOG.md', 'version.json', 'scripts/', '.gitignore', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md', '更新分发'];
   const inScope = (f) => ALLOW_PREFIX.some((p) => f.indexOf(p) === 0);
   t('V10 改动全部落在更新链路 UI / 样式 / 版本与测试脚本范围内', touched.every(inScope), touched.filter((f) => !inScope(f)).join(' | ') || '无越界文件');
 

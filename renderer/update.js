@@ -35,6 +35,8 @@ const els = {
   openPageBtn: document.getElementById('openPageBtn'),
   // v1.6.0：升级未能启动时的手动兜底入口（把安装包放到下载文件夹并选中）
   openInstallerBtn: document.getElementById('openInstallerBtn'),
+  // v1.6.1：慢网兜底入口（复制下载链接给浏览器 / 下载器续传）
+  copyLinkBtn: document.getElementById('copyLinkBtn'),
   laterBtn: document.getElementById('laterBtn'),
   updateBtn: document.getElementById('updateBtn'),
 };
@@ -130,6 +132,7 @@ function resetActions() {
   els.updateBtn.hidden = true;
   els.retryBtn.hidden = true;
   els.openPageBtn.hidden = true;
+  if (els.copyLinkBtn) els.copyLinkBtn.hidden = true;
   if (els.openInstallerBtn) els.openInstallerBtn.hidden = true;
   els.laterBtn.hidden = true;
   hideProgress();
@@ -201,10 +204,14 @@ function enterRetrying(s) {
       ? '文件大小校验不匹配'
       : s && s.reason === 'stalled'
       ? '网络停滞中断'
+      : s && s.reason === 'timeout'
+      ? '本次尝试超过时长上限'
+      : s && s.reason === 'range-mismatch'
+      ? '服务端不支持续传区间'
       : '下载中断';
   const nth = s ? Number(s.attempt) || 0 : 0;
   const max = s ? Number(s.maxRetries) || 3 : 3;
-  setStatus(`${reason}，正在自动重试（第 ${nth}/${max} 次）…`, 'has-update');
+  setStatus(`${reason}，正在从断点继续（第 ${nth}/${max} 次）…`, 'has-update');
 }
 
 function enterVerified(res) {
@@ -231,10 +238,14 @@ function enterFailed(res) {
   els.updateBtn.textContent = '立即更新';
   els.retryBtn.hidden = false;
   els.openPageBtn.hidden = false;
+  if (els.copyLinkBtn) els.copyLinkBtn.hidden = false;
   els.laterBtn.hidden = false;
-  setStatus('下载不完整，旧版继续运行', 'error');
+  // v1.6.1：已下字节 > 0 时明确说明「不会白下」——慢网用户最怕从头重来
+  const got = res && Number(res.loadedBytes) > 0 ? Number(res.loadedBytes) : 0;
+  setStatus(got ? '下载中断，已下部分会保留，重试从断点继续' : '下载不完整，旧版继续运行', 'error');
   const kept = res && res.keptPath ? '\n保留的临时包：' + baseName(res.keptPath) : '';
-  showError(((res && res.message) || '下载安装包失败，旧版继续运行') + kept);
+  const resumeNote = got ? '\n已下载 ' + formatSize(got) + '，点【重试下载】会从断点继续，不会从头重下。' : '';
+  showError(((res && res.message) || '下载安装包失败，旧版继续运行') + resumeNote + kept);
 }
 
 function enterPreparing() {
@@ -394,6 +405,25 @@ document.addEventListener('DOMContentLoaded', () => {
     if (api && typeof api.openReleases === 'function') api.openReleases();
   });
 
+  // v1.6.1：慢网兜底——复制下载链接，用户可丢进浏览器 / 下载器断点续传
+  if (els.copyLinkBtn) {
+    els.copyLinkBtn.addEventListener('click', async () => {
+      const api = window.lyricsAPI && window.lyricsAPI.update;
+      if (!api || typeof api.copyDownloadUrl !== 'function') {
+        showError('更新接口未就绪，请重启程序后重试');
+        return;
+      }
+      let res;
+      try {
+        res = await api.copyDownloadUrl();
+      } catch (err) {
+        res = { ok: false, message: err && err.message ? err.message : String(err) };
+      }
+      if (res && res.ok) setStatus('下载链接已复制，可粘贴到浏览器或下载器里续传', 'has-update');
+      else showError((res && res.message) || '复制下载链接失败');
+    });
+  }
+
   // v1.6.0：升级未完成时的手动兜底——把已校验的安装包放到「下载」文件夹并选中
   if (els.openInstallerBtn) {
     els.openInstallerBtn.addEventListener('click', async () => {
@@ -430,6 +460,12 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!status || !status.stage) return;
       if (status.stage === 'downloading') {
         enterDownloading(status);
+        return;
+      }
+      if (status.stage === 'resume') {
+        // v1.6.1：跨 App 重启后从断点接着下
+        enterDownloading(status);
+        setStatus('发现上次未下完的安装包，从断点继续下载（已下部分不会作废）', 'has-update');
         return;
       }
       if (status.stage === 'retry') {
