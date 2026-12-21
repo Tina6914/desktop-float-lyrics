@@ -4,6 +4,17 @@
   padding: 0;
 }
 
+/*
+ * v1.5.9：hidden 兜底。
+ * 本文件给 .update-box 写了 display: flex，作者样式会覆盖浏览器默认样式表的
+ * [hidden] { display: none }，导致渲染层 updateBox.hidden = true 后区块仍然可见
+ * （「已是最新版本」「检查失败」时残留 -- → -- 与空的本次更新框）。
+ * 与 renderer/cache.css、prompt.css、style.css 采用同一约定。
+ */
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   width: 100%;

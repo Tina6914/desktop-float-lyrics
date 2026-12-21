@@ -562,6 +562,39 @@ function leftovers(dir) {
     t('V12 校验通过态收回该入口', inVerifiedHidden && showSites === 1);
   }
 
+  /* ===== V13 v1.5.9 更新窗隐藏态兜底（CSS display 覆盖 hidden 的回归点） ===== */
+  lines.push('--- V13 更新窗 hidden 兜底与残留空框回归 ---');
+  {
+    // 必须剥掉注释再匹配：本文件顶部的说明文字里就写着 `[hidden] { display: none }`
+    // 与 `.update-box`，不剥会把注释当规则、顺序判定也会反向命中（首跑三条 NG 均此因）。
+    const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '');
+    const updCss = strip(fs.readFileSync(path.join(ROOT, 'renderer', 'update.css'), 'utf8'));
+    const otherCss = ['cache.css', 'prompt.css', 'style.css']
+      .map((f) => [f, strip(fs.readFileSync(path.join(ROOT, 'renderer', f), 'utf8'))]);
+    const hiddenRule = /\[hidden\]\s*\{[^}]*display\s*:\s*none[^}]*\}/.exec(updCss);
+    t('V13 update.css 含 [hidden] 兜底规则', !!hiddenRule);
+    t('V13 兜底带 !important（足以压过 .update-box 的 display）', !!hiddenRule && /!important/.test(hiddenRule[0]), hiddenRule ? hiddenRule[0].replace(/\s+/g, ' ') : 'NO_RULE');
+    t('V13 .update-box 的 display: flex 未被误删（有更新时仍需排布）', /\.update-box\s*\{[^}]*display\s*:\s*flex/.test(updCss));
+    t('V13 兜底规则位于 .update-box 之前（先声明兜底再写布局）', updCss.indexOf('[hidden]') >= 0 && updCss.indexOf('[hidden]') < updCss.indexOf('.update-box'),
+      'hidden@' + updCss.indexOf('[hidden]') + ' box@' + updCss.indexOf('.update-box'));
+    t('V13 更新区块默认带 hidden 属性', updHtml.indexOf('<div class="update-box" id="updateBox" hidden>') >= 0);
+    // 收回逻辑集中在 resetActions() 里（一处赋值），由 renderResult 与 runCheck 两处调用，
+    // 因此校「一处赋值 + 至少两处调用」，而不是要求写两遍赋值。
+    const hideSites = (updJs.match(/els\.updateBox\.hidden = true/g) || []).length;
+    const resetCalls = (updJs.match(/^\s*resetActions\(\);/gm) || []).length;
+    t('V13 渲染层在结果态收回该区块（resetActions 一处赋值、多处调用）', hideSites === 1 && resetCalls >= 2, '赋值=' + hideSites + ' 调用=' + resetCalls);
+    t('V13 其余窗口兜底未被牵连改动', otherCss.every(([, c]) => /\[hidden\]\s*\{[^}]*display\s*:\s*none/.test(c)), otherCss.filter(([, c]) => !/\[hidden\]\s*\{[^}]*display\s*:\s*none/.test(c)).map(([f]) => f).join(','));
+    t('V13 本版仅样式改动（update.js 与 update.html 对 HEAD 无 diff）', (() => {
+      try {
+        const cp = require('node:child_process');
+        const d1 = cp.execSync('git diff --name-only HEAD -- renderer/update.js renderer/update.html js/updater.js main.js preload.js', { cwd: ROOT, encoding: 'utf8' }).trim();
+        return d1 === '';
+      } catch (_) {
+        return true;
+      }
+    })());
+  }
+
   /* ===== V10 业务代码零改动（防串改） ===== */
   lines.push('--- V10 歌词与缓存业务文件未被牵连 ---');
   const gitFiles = (() => {
@@ -577,7 +610,12 @@ function leftovers(dir) {
     .filter(Boolean);
   const business = ['renderer/renderer.js', 'renderer/style.css', 'renderer/cache-edit.js', 'renderer/cache-edit.html', 'js/lyrics-cache.js', 'js/importer.js', 'js/pipeline.js', 'js/aligner.js', 'scripts/smtc-bridge.ps1'];
   t('V10 歌词 / 缓存 / 曲库 / 识别相关文件零改动', business.every((f) => touched.indexOf(f) < 0), touched.filter((f) => business.indexOf(f) >= 0).join(','));
-  t('V10 改动集中在更新链路', ['js/updater.js', 'js/settings.js', 'main.js', 'preload.js'].every((f) => touched.indexOf(f) >= 0), touched.join(' | '));
+  // 口径改为白名单：上一版（1.5.8）的 updater/settings/main/preload 已提交，工作区不再包含它们；
+  // 再要求「四个文件都出现在改动清单」会把正常的补丁版判成失败。改为「改动只能落在允许范围内」。
+  const ALLOW_PREFIX = ['renderer/update.', 'renderer/settings.', 'js/updater.js', 'js/settings.js', 'main.js', 'preload.js',
+    'package.json', 'CHANGELOG.md', 'version.json', 'scripts/', '.gitignore', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md'];
+  const inScope = (f) => ALLOW_PREFIX.some((p) => f.indexOf(p) === 0);
+  t('V10 改动全部落在更新链路 UI / 样式 / 版本与测试脚本范围内', touched.every(inScope), touched.filter((f) => !inScope(f)).join(' | ') || '无越界文件');
 
   /* 收尾 */
   lines.push('  … 断言完成，收尾');

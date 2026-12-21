@@ -10,6 +10,9 @@
  * 场景由命令行参数选择（同一进程只能启动一次）：
  *   bad    安装包地址 404
  *   trunc  服务端只发一半字节后断开（体积/哈希必然不符）
+ *   latest 清单版本与本地一致 → 先验「已是最新版本」态，再把源指向 404 并点【检查更新】
+ *          验「检查更新失败」态；两态都要求更新区块的**计算样式** display 为 none
+ *          （v1.5.9 回归点：CSS 的 display 会覆盖 hidden 属性，只看 .hidden 发现不了）
  *
  * 断言重点（对应 r37 / r38 / r39）：
  *   - 弹窗内容真实渲染（版本号、更新日志、安装包信息、状态行）
@@ -40,7 +43,9 @@ const { app, BrowserWindow } = require('electron');
 app.setPath('userData', tempUserData);
 app.commandLine.appendSwitch('disable-gpu');
 
-const PORT = SCENARIO === 'trunc' ? 8796 : 8795;
+const PORT = SCENARIO === 'trunc' ? 8796 : SCENARIO === 'latest' ? 8797 : 8795;
+// latest 场景没有可点的「立即更新」，只验结果态的界面显隐
+const IS_RESULT_ONLY = SCENARIO === 'latest';
 const PKG = Buffer.alloc(2 * 1024 * 1024, 5);
 const PKG_SHA = crypto.createHash('sha256').update(PKG).digest('hex');
 const PKG_NAME = SCENARIO === 'trunc' ? 'setup.bin' : 'nope.bin';
@@ -92,6 +97,8 @@ async function waitFor(fn, timeoutMs, stepMs) {
 
 /* ---------------- 假更新源 ---------------- */
 const reqLog = [];
+// latest 场景第二阶段：置为 true 后清单请求返回 404，用于走「检查更新失败」态
+let failNextManifest = false;
 const server = http.createServer((req, res) => {
   const key = req.method + ' ' + String(req.url || '').split('?')[0];
   reqLog.push(key);
@@ -100,6 +107,25 @@ const server = http.createServer((req, res) => {
       version: LATEST,
       changelog: CHANGELOG,
       setupPath: SCENARIO === 'trunc' ? 'setup.bin' : 'nope.bin',
+      fileSize: PKG.length,
+      sha256: PKG_SHA,
+    };
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(manifest));
+    return;
+  }
+  if (key === 'GET /latest/version.json') {
+    if (failNextManifest) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('manifest gone');
+      return;
+    }
+    // 版本与本地一致 → 客户端应判 hasUpdate=false，进入「已是最新版本」态
+    const manifest = {
+      version: app.getVersion(),
+      changelog: CHANGELOG,
+      summary: '本场景清单版本与本地一致，应判定为已是最新版本。',
+      setupPath: PKG_NAME,
       fileSize: PKG.length,
       sha256: PKG_SHA,
     };
@@ -196,8 +222,39 @@ async function runAll() {
   lines.push('  本地版本(本运行环境)=' + app.getVersion() + ' 清单版本=' + LATEST);
   await delay(1500);
 
+  if (IS_RESULT_ONLY) {
+    /* latest 场景：清单版本与本地一致 → hasUpdate=false，按设计**不会**自动弹窗。
+       这里先断言「没有乱弹」，再照抄 main.js:584 openUpdateWindow 的生产参数手动开一扇
+       （等价于用户点托盘【检查更新】），窗口仍走真实 update:check IPC 与真实 update.css。 */
+    await delay(2500);
+    t('A 无新版本时不自动弹更新窗（仅 hasUpdate=true 才弹）', !findUpdateWindow(), '已存在窗口=' + BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed()).map((w) => w.getTitle()).join(','));
+    const manual = new BrowserWindow({
+      width: 580,
+      height: 480,
+      show: false,
+      frame: false,
+      transparent: false,
+      resizable: false,
+      maximizable: false,
+      minimizable: true,
+      fullscreenable: false,
+      alwaysOnTop: true,
+      skipTaskbar: false,
+      backgroundColor: '#10141c',
+      title: '检查更新',
+      webPreferences: {
+        preload: path.join(ROOT, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
+      },
+    });
+    manual.loadFile(path.join(ROOT, 'renderer', 'update.html'));
+    await delay(1200);
+  }
+
   const win = await waitFor(findUpdateWindow, 20000, 300);
-  t('A 启动自动检查后更新窗自动出现（真实 main.js 链路）', !!win, 'serverRequests=' + (reqLog.length ? reqLog.join(',') : '一条都没收到'));
+  t('A 更新窗可用（' + (IS_RESULT_ONLY ? '托盘【检查更新】同款入口手动打开' : '启动自动检查后自动出现') + '，真实 main.js 链路）', !!win, 'serverRequests=' + (reqLog.length ? reqLog.join(',') : '一条都没收到'));
   if (!win) return;
 
   const float = findFloatWindow();
@@ -212,9 +269,22 @@ async function runAll() {
   t('A 更新窗完成首屏检查并进入结果态', !!settled, settled || '仍停留在检查中');
 
   const view = await win.webContents.executeJavaScript(
-    "(function(){var g=function(i){var e=document.getElementById(i);return e?{text:e.textContent,hidden:e.hidden,disabled:e.disabled,cls:e.className}:null;};var d=document.getElementById('logDetails');return {cur:g('currentVersion'),curVer:g('curVer'),latestVer:g('latestVer'),changelog:g('changelog'),summary:g('updateSummary'),logOpen:d?d.open:null,pkgInfo:g('pkgInfo'),status:g('statusText'),err:g('errorBox'),updateBtn:g('updateBtn'),laterBtn:g('laterBtn'),boxHidden:(document.getElementById('updateBox')||{}).hidden};})()"
+    "(function(){var g=function(i){var e=document.getElementById(i);return e?{text:e.textContent,hidden:e.hidden,disabled:e.disabled,cls:e.className}:null;};var dp=function(i){var e=document.getElementById(i);return e?getComputedStyle(e).display:'NOEL';};var sh=function(i){var e=document.getElementById(i);return e?e.getClientRects().length>0:false;};var d=document.getElementById('logDetails');return {cur:g('currentVersion'),curVer:g('curVer'),latestVer:g('latestVer'),changelog:g('changelog'),summary:g('updateSummary'),logOpen:d?d.open:null,pkgInfo:g('pkgInfo'),status:g('statusText'),err:g('errorBox'),updateBtn:g('updateBtn'),laterBtn:g('laterBtn'),boxHidden:(document.getElementById('updateBox')||{}).hidden,boxDisplay:dp('updateBox'),curVerDisplay:dp('curVer'),summaryDisplay:dp('updateSummary'),logDisplay:dp('logDetails'),boxShown:sh('updateBox'),curVerShown:sh('curVer'),summaryShown:sh('updateSummary'),logShown:sh('logDetails'),errShown:sh('errorBox'),openShown:sh('openPageBtn')};})()"
   );
   const localVer = app.getVersion();
+  if (IS_RESULT_ONLY) {
+    /* v1.5.9 回归点：「已是最新版本」时更新区块必须真的不可见——只看 .hidden 属性发现不了
+       CSS 里 .update-box{display:flex} 对 hidden 的覆盖，故一律读计算样式。 */
+    t('B 状态行为已是最新版本', !!(view.status && view.status.text.indexOf('已是最新版本') >= 0), JSON.stringify(view.status));
+    t('B 更新区块 hidden 为 true', view.boxHidden === true, 'boxHidden=' + view.boxHidden);
+    t('B 更新区块计算样式 display=none（hidden 未被 CSS 覆盖）', view.boxDisplay === 'none', 'boxDisplay=' + view.boxDisplay);
+    // 父级 display:none 时子元素自身 computed display 仍是 block，只能按是否真的渲染出来判定
+    t('B 版本对比 / 本次更新框 / 日志折叠三者均未渲染', view.boxShown === false && view.curVerShown === false && view.summaryShown === false && view.logShown === false,
+      'box=' + view.boxShown + ' curVer=' + view.curVerShown + ' summary=' + view.summaryShown + ' log=' + view.logShown);
+    t('B 顶部当前版本按本地版本渲染 v' + localVer, !!(view.cur && String(view.cur.text).indexOf(localVer) >= 0), JSON.stringify(view.cur));
+    t('B 立即更新按钮隐藏、以后再说可见', !!(view.updateBtn && view.updateBtn.hidden === true && view.laterBtn && view.laterBtn.hidden === false),
+      JSON.stringify({ updateBtn: view.updateBtn && view.updateBtn.hidden, laterBtn: view.laterBtn && view.laterBtn.hidden }));
+  } else {
   t('B 当前版本按运行环境本地版本渲染 v' + localVer, !!(view.cur && String(view.cur.text).indexOf(localVer) >= 0), JSON.stringify(view.cur));
   t('B 最新版本渲染为 v' + LATEST, !!(view.latestVer && view.latestVer.text === 'v' + LATEST), JSON.stringify(view.latestVer));
   t('B 完整更新日志仍渲染（折叠区内，首行与条数）', !!(view.changelog && view.changelog.text.indexOf('v' + LATEST + ' 更新窗自测') === 0 && view.changelog.text.split('\n').length >= 3), JSON.stringify((view.changelog || {}).text || '').slice(0, 80));
@@ -228,6 +298,9 @@ async function runAll() {
   t('B 状态行为发现新版本提示', !!(view.status && view.status.text.indexOf('发现新版本') >= 0), JSON.stringify(view.status));
   t('B 更新区块已展开、错误框隐藏', view.boxHidden === false && !!(view.err && view.err.hidden === true), 'boxHidden=' + view.boxHidden + ' errHidden=' + (view.err && view.err.hidden));
   t('B 立即更新按钮可见可用', !!(view.updateBtn && view.updateBtn.hidden === false && view.updateBtn.disabled === false), JSON.stringify(view.updateBtn));
+  t('B 有更新时更新区块与版本对比、本次更新框均真的渲染', view.boxDisplay !== 'none' && view.boxShown === true && view.curVerShown === true && view.summaryShown === true,
+    'box=' + view.boxDisplay + '/' + view.boxShown + ' curVer=' + view.curVerShown + ' summary=' + view.summaryShown);
+  }
 
   const img = await win.webContents.capturePage();
   const png = path.join(shotDir, 'update-window-' + SCENARIO + '.png');
@@ -238,6 +311,7 @@ async function runAll() {
 
   /* ---------------- 点击「立即更新」→ 下载失败 ---------------- */
   const winCountBefore = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed()).length;
+  if (!IS_RESULT_ONLY) {
   await win.webContents.executeJavaScript("document.getElementById('updateBtn').click()");
   const after = await waitFor(async () => {
     const v = await win.webContents.executeJavaScript(
@@ -255,6 +329,25 @@ async function runAll() {
     t('D 提供【重试】按钮（校验失败可原地续传重试）', after.retryVisible === true, JSON.stringify({ retry: after.retryVisible, status: after.status }));
     t('D 按钮恢复为可再次点击的「立即更新」', after.btnText === '立即更新' && after.btnDisabled === false && after.btnHidden === false, JSON.stringify({ t: after.btnText, d: after.btnDisabled, h: after.btnHidden }));
     t('D 失败后进度条收起', after.progressVisible === false, 'progressVisible=' + after.progressVisible + ' text=' + after.progressText);
+  }
+  }
+
+  /* -------- latest 场景第二阶段：清单改指 404 后点【检查更新】→ 检查失败态 -------- */
+  if (IS_RESULT_ONLY) {
+    failNextManifest = true;
+    await win.webContents.executeJavaScript("document.getElementById('recheckBtn').click()");
+    const bad = await waitFor(async () => {
+      const v = await win.webContents.executeJavaScript(
+        "(function(){var s=document.getElementById('statusText');var e=document.getElementById('errorBox');var o=document.getElementById('openPageBtn');var b=document.getElementById('updateBox');return {status:s?s.textContent:'',errHidden:e?e.hidden:true,errText:e?e.textContent:'',errDisplay:e?getComputedStyle(e).display:'',openVisible:o?o.hidden===false:false,boxDisplay:b?getComputedStyle(b).display:''};})()"
+      );
+      return v && v.status && v.status.indexOf('检查更新失败') >= 0 ? v : null;
+    }, 30000, 400);
+    t('D 清单不可用时状态行提示检查更新失败', !!bad, JSON.stringify(bad));
+    if (bad) {
+      t('D 检查失败态更新区块计算样式仍为 none（不残留 -- → --）', bad.boxDisplay === 'none', 'boxDisplay=' + bad.boxDisplay);
+      t('D 检查失败态窗内给出具体原因', bad.errHidden === false && String(bad.errText).length > 0 && bad.errDisplay !== 'none', JSON.stringify(bad));
+      t('D 检查失败态显示【打开发布页】出口', bad.openVisible === true, JSON.stringify(bad));
+    }
   }
 
   const winCountAfter = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed()).length;

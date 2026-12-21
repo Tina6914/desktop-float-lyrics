@@ -1,3 +1,19 @@
+## v1.5.9
+
+### 🐛 修复：更新窗在「已是最新版本」「检查更新失败」时残留空的版本对比区
+
+- **现象**（真实用户 19:00 截图）：状态行已显示「已是最新版本」，下方却仍渲染 `当前版本 -- → 最新版本 --`、一个空的「本次更新」绿框和「查看完整更新日志」折叠项；检查失败时同样残留，容易被读成「没连上」或「数据丢了」。
+- **根因**：`renderer/update.css` 给 `.update-box` 写了 `display: flex`，而该文件是四个渲染样式表中唯一缺 `[hidden]` 兜底的。渲染层 `resetActions()` 里 `updateBox.hidden = true` 确实执行了，但作者样式表的 `display` 优先于浏览器默认样式表的 `[hidden] { display: none }`，区块因此始终可见，露出 HTML 里的 `--` 占位与空框。
+- **修复**：`renderer/update.css` 顶部补 `[hidden] { display: none !important; }`，与 `cache.css` / `prompt.css` / `style.css` 同一约定。**纯样式一行**，`renderer/update.js`、`renderer/update.html` 与更新链路逻辑零改动。
+- **影响范围核对**：更新窗 9 个使用 `hidden` 的元素中只有 `.update-box` 被显式设了 `display`（`.error-box` / `.progress` / `.btn` 均未设）；其余窗口排查无同类风险（`settings.html` 不用 `hidden` 属性、`settings.js` 的 `hidden` 赋值点 0 处）。Electron 探针实测：修复前 `.update-box` 在 `hidden=true` 时 computed `display=flex`，注入该兜底后为 `none`。
+
+### 🧪 自测与回归
+
+- **用例补强（本版新增，堵同类盲区）**：`scripts/verify-update-ui-15.js` 新增 `latest` 场景（清单版本 = 本地版本）——先断言「无新版本时不自动弹窗」（按设计只有 `hasUpdate=true` 才弹），再照抄 `main.js` 的 `openUpdateWindow` 生产参数手动开窗（等价于用户点托盘【检查更新】），断言状态行「已是最新版本」、`#updateBox` 计算样式 `display: none`、版本对比 / 本次更新框 / 日志折叠三者均未渲染（按 `getClientRects()` 判定——父级隐藏时子元素自身 computed display 仍是 `block`，只看 display 会误判）；随后把清单改指 404 并点【检查更新】，断言失败态同样不残留、窗内给出具体原因、【打开发布页】出口出现。**此前用例只读 `.hidden` 属性，正是这个取证盲区让该缺陷连过多轮回归并发布。**
+- **专项** `scripts/verify-update-158.js` 新增 V13 段 8 项（兜底规则存在且带 `!important`、`.update-box{display:flex}` 未被误删、兜底先于布局声明、更新区块默认带 `hidden`、渲染层收回逻辑「一处赋值 + 两处调用」、其余三个样式表兜底未被牵连、本版仅样式改动）；V10 的改动范围断言由「四个更新链路文件都必须出现在改动清单」改为白名单口径（补丁版工作区本就不含上一版已提交的文件）。结果 **134 通过 / 0 失败 / 0 未验证**。
+- **全套回归**：更新窗 `latest` **22/0**、`bad` **30/0**、`trunc` **31/0**；`verify-update-15` **115/0**、`verify-update` **30/0**、`verify-layout` **13/0**、`verify-ui-113` **10/0**、`verify-close-14` **39/0**、`verify-role-15` **145/0**、`verify-cache-flow` **36/0/1**（唯一未验证仍为 E5 实机拖动进度条，与历史基线一致）。
+- **零改动实证**：`renderer/renderer.js`、`renderer/style.css`、`renderer/cache-edit.*`、`js/lyrics-cache.js`、`js/importer.js`、`js/pipeline.js`、`js/aligner.js`、`scripts/smtc-bridge.ps1` 的 `git diff --stat` 实测为空；本版产品代码改动仅 `renderer/update.css` 一个文件。
+
 ## v1.5.8
 
 ### 🆕 自动更新全套流程修正（本版只改更新链路与更新窗/设置窗，歌词、缓存、曲库、播放识别代码零改动）
