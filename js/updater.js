@@ -112,6 +112,19 @@ const DOWNLOAD_MAX_RETRIES = 3;
 const DOWNLOAD_RETRY_DELAY_MS = 1500;
 const KEEP_FAILED_PACKAGES = 1;
 
+/* ---------------- v1.6.0：升级失败可感知 ---------------- */
+/**
+ * 助手启动确认窗口与轮询间隔。
+ * 判据是助手自己写进日志的首行 `helper start`，不是 spawn 是否返回了子进程句柄——
+ * 1.5.9 现场即为「spawn 成功但脚本一行未执行」：下载与三重校验全对、日志零行、程序照退。
+ */
+const HELPER_START_TIMEOUT_MS = 3000;
+const HELPER_START_POLL_MS = 150;
+const HELPER_START_MARKER = 'helper start';
+/** 升级意图文件（落 tempRoot，不往 userData 新增文件）与提示有效期 */
+const UPDATE_INTENT_FILE = 'update-intent.json';
+const UPDATE_INTENT_TTL_MS = 10 * 60 * 1000;
+
 /** 给网络类失败打上有界的原因码，调用方据此静默处理 */
 function makeError(code, message) {
   const err = new Error(message || String(code));
@@ -1120,30 +1133,46 @@ class Updater {
    * 生成并启动「安装版」更新助手脚本：
    * 等待当前 App 退出 → 静默运行新版 NSIS 安装包（沿用原安装目录）→ 安装完成后启动新版。
    */
-  commitInstaller(opts) {
-    const { tempPath, installDir, exeName, pid } = opts;
+commitInstaller(opts) {
+    const { tempPath, installDir, exeName, pid, expectedVersion } = opts;
     const helperPath = path.join(this.tempRoot, `dfl-install-${Date.now()}.ps1`);
     const targetExe = path.join(installDir, exeName);
     const logPath = path.join(this.tempRoot, 'dfl-update.log');
+    const expected = String(expectedVersion || '');
     const script = [
       "$ErrorActionPreference = 'SilentlyContinue'",
       `$target = ${psQuote(targetExe)}`,
       `$installDir = ${psQuote(installDir)}`,
       `$mainPid = ${Number(pid) || 0}`,
       `$log = ${psQuote(logPath)}`,
+      `$expected = ${psQuote(expected)}`,
+      // 归一为三段 x.y.z 再比，规避 1.6.0 与 1.6.0.0 的形态差异
+      'function Norm-Ver($v) {',
+      '  $p = ([string]$v).Split([char]46)',
+      '  if ($p.Length -ge 3) { return (($p[0..2]) -join [char]46) }',
+      '  return [string]$v',
+      '}',
+      // v1.6.0：助手自证已启动。主进程据此判断「脚本真的在跑」，写不出这行即视为拉起失败
+      `Add-Content -LiteralPath $log -Value "$([datetime]::Now) ${HELPER_START_MARKER} pid=$PID mode=installer expected=$expected" -Encoding UTF8`,
       // v1.5.8 纠偏（r85）：旧实例没关干净 → NSIS 覆盖安装被文件占用中止（用户实测「无法更新」）
       ...buildUnlockBlock('$target', '$log'),
       `Add-Content -LiteralPath $log -Value "$([datetime]::Now) installer begin exitWaiting" -Encoding UTF8`,
       `$proc = Start-Process -FilePath ${psQuote(tempPath)} -ArgumentList '/S', ${psQuote('/D=' + installDir)} -Wait -PassThru`,
       `if ($proc -and $proc.ExitCode -ne 0) { Add-Content -LiteralPath $log -Value "$([datetime]::Now) installer exit=$($proc.ExitCode)" -Encoding UTF8 }`,
+      // v1.6.0：装完复测 FileVersion。版本没变就不算升级成功，写 mismatch 后 exit 4，不拿旧版冒充新版拉起来
+      `$actual = ''`,
+      `try { $actual = [string]((Get-Item -LiteralPath $target).VersionInfo.FileVersion) } catch {}`,
+      `Add-Content -LiteralPath $log -Value "$([datetime]::Now) installed version=$actual expected=$expected" -Encoding UTF8`,
+      `if (-not $actual) { Add-Content -LiteralPath $log -Value "$([datetime]::Now) install version mismatch: FileVersion unreadable" -Encoding UTF8; exit 4 }`,
+      `if (((Norm-Ver $actual)) -ne ((Norm-Ver $expected))) { Add-Content -LiteralPath $log -Value "$([datetime]::Now) install version mismatch actual=$actual expected=$expected" -Encoding UTF8; exit 4 }`,
       `Start-Process -FilePath $target`,
       '',
     ].join('\r\n');
     // v1.5.7：补 UTF-8 BOM。Windows PowerShell 5.1 对无 BOM 的 .ps1 按系统 ANSI（GBK）解码，
     // 安装目录或 exe 文件名含中文时路径会被解码成乱码，导致 NSIS 静默安装不落地（实测缺陷）。
     fs.writeFileSync(helperPath, '\uFEFF' + script, 'utf8');
-    this.spawnHelper(helperPath);
-    return { ok: true, helperPath };
+    const helper = this.spawnHelper(helperPath, logPath);
+    return { ok: true, helperPath, logPath, expectedVersion: expected, child: helper.child, started: helper.started };
   }
 
   /**
@@ -1151,10 +1180,11 @@ class Updater {
    * 等待当前 portable 进程退出 → 用新版文件覆盖原 exe → 启动新版。
    * 原 exe 被占用 / 覆盖失败时保留旧文件并提示，不删除旧文件。
    */
-  commitPortable(opts) {
-    const { tempPath, originalExe, pid } = opts;
+commitPortable(opts) {
+    const { tempPath, originalExe, pid, expectedVersion } = opts;
     const helperPath = path.join(this.tempRoot, `dfl-portable-${Date.now()}.ps1`);
     const logPath = path.join(this.tempRoot, 'dfl-update.log');
+    const expected = String(expectedVersion || '');
     const script = [
       "$ErrorActionPreference = 'SilentlyContinue'",
       `$original = ${psQuote(originalExe)}`,
@@ -1162,9 +1192,23 @@ class Updater {
       `$installDir = Split-Path -Parent $original`,
       `$mainPid = ${Number(pid) || 0}`,
       `$log = ${psQuote(logPath)}`,
+      `$expected = ${psQuote(expected)}`,
+      'function Norm-Ver($v) {',
+      '  $p = ([string]$v).Split([char]46)',
+      '  if ($p.Length -ge 3) { return (($p[0..2]) -join [char]46) }',
+      '  return [string]$v',
+      '}',
+      // v1.6.0：与安装版同一套启动自证
+      `Add-Content -LiteralPath $log -Value "$([datetime]::Now) ${HELPER_START_MARKER} pid=$PID mode=portable expected=$expected" -Encoding UTF8`,
       // v1.5.8 纠偏（r85）：便携版同样先结束旧实例并等待 exe 解锁，替换失败时重启旧版不清临时件
       ...buildUnlockBlock('$original', '$log'),
       `try { Copy-Item -LiteralPath $staged -Destination $original -Force -ErrorAction Stop; Add-Content -LiteralPath $log -Value "$([datetime]::Now) portable copy ok" -Encoding UTF8 } catch { Add-Content -LiteralPath $log -Value "$([datetime]::Now) portable copy fail: $($_.Exception.Message)" -Encoding UTF8; Start-Process -FilePath $original; exit 2 }`,
+      // v1.6.0：替换后复测 exe 版本；不符则重启旧版并 exit 4（旧版可用优先于假装成功）
+      `$actual = ''`,
+      `try { $actual = [string]((Get-Item -LiteralPath $original).VersionInfo.FileVersion) } catch {}`,
+      `Add-Content -LiteralPath $log -Value "$([datetime]::Now) portable version=$actual expected=$expected" -Encoding UTF8`,
+      `if (-not $actual) { Add-Content -LiteralPath $log -Value "$([datetime]::Now) portable version mismatch: FileVersion unreadable" -Encoding UTF8; Start-Process -FilePath $original; exit 4 }`,
+      `if (((Norm-Ver $actual)) -ne ((Norm-Ver $expected))) { Add-Content -LiteralPath $log -Value "$([datetime]::Now) portable version mismatch actual=$actual expected=$expected" -Encoding UTF8; Start-Process -FilePath $original; exit 4 }`,
       `Start-Process -FilePath $original`,
       `Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue`,
       '',
@@ -1172,19 +1216,157 @@ class Updater {
     // v1.5.7：补 UTF-8 BOM。Windows PowerShell 5.1 对无 BOM 的 .ps1 按系统 ANSI（GBK）解码，
     // 安装目录或 exe 文件名含中文时路径会被解码成乱码，导致 NSIS 静默安装不落地（实测缺陷）。
     fs.writeFileSync(helperPath, '\uFEFF' + script, 'utf8');
-    this.spawnHelper(helperPath);
-    return { ok: true, helperPath };
+    const helper = this.spawnHelper(helperPath, logPath);
+    return { ok: true, helperPath, logPath, expectedVersion: expected, child: helper.child, started: helper.started };
   }
 
-  spawnHelper(helperPath) {
+/**
+   * v1.6.0：拉起助手脚本，并给出「脚本真的跑起来了」的回执。
+   *
+   * 1.5.9 现场：`spawn` 返回了子进程、`app.quit()` 正常执行，但助手脚本一行未跑（日志零行、
+   * 安装目录零写入），用户看到「点了升级、程序关闭、版本没变」。原实现只看 spawn 有没有抛错，
+   * 无 `error` 监听、无回执 → 必然静默。
+   *
+   * @returns {{child:*, started:Promise<{ok:boolean,reason:string,message:string}>}}
+   */
+  spawnHelper(helperPath, logPath) {
     const spawn = this._spawn || require('node:child_process').spawn;
-    const child = spawn(
-      'powershell.exe',
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', helperPath],
-      { detached: true, stdio: 'ignore', windowsHide: true }
-    );
+    const started = this._waitHelperStarted(logPath);
+    let child = null;
+    try {
+      child = spawn(
+        'powershell.exe',
+        ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', helperPath],
+        { detached: true, stdio: 'ignore', windowsHide: true }
+      );
+    } catch (err) {
+      // ENOENT / EACCES / EPERM：安全软件拦截或 powershell 不可用，同步就能判失败
+      if (typeof started.abort === 'function') {
+        started.abort('spawn-error', '无法启动安装助手进程：' + (err && err.message ? err.message : String(err)));
+      }
+      return { child: null, started };
+    }
+    if (child && typeof child.on === 'function') {
+      child.on('error', (err) => {
+        if (typeof started.abort === 'function') {
+          started.abort('spawn-error', '安装助手进程报错：' + (err && err.message ? err.message : String(err)));
+        }
+      });
+      child.on('exit', (code, signal) => {
+        if (typeof started.abort === 'function') {
+          started.abort('helper-exit', '安装助手进程提前退出（code=' + code + '，signal=' + signal + '）');
+        }
+      });
+    }
     if (child && typeof child.unref === 'function') child.unref();
-    return child;
+    return { child, started };
+  }
+
+  /**
+   * 轮询助手日志直到出现首行 `helper start`，或超时 / 被提前判失败。
+   * 返回的 Promise 额外挂 `abort(reason, message)`，供 spawn 异常与进程退出立刻终结等待。
+   */
+  _waitHelperStarted(logPath) {
+    const self = this;
+    let settled = false;
+    let timer = null;
+    let abortFn = null;
+    const promise = new Promise((resolve) => {
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        timer = null;
+        resolve(result);
+      };
+      abortFn = (reason, message) => finish({ ok: false, reason, message });
+      const deadline = Date.now() + HELPER_START_TIMEOUT_MS;
+      const tick = () => {
+        if (settled) return;
+        if (self._helperLogHasStart(logPath)) {
+          return finish({ ok: true, reason: 'started', message: '安装助手已启动' });
+        }
+        if (Date.now() >= deadline) {
+          return finish({
+            ok: false,
+            reason: 'helper-not-started',
+            message:
+              '安装助手未在 ' +
+              Math.round(HELPER_START_TIMEOUT_MS / 1000) +
+              ' 秒内启动（可能被安全软件拦截或系统策略阻止）',
+          });
+        }
+        timer = setTimeout(tick, HELPER_START_POLL_MS);
+      };
+      tick();
+    });
+    promise.abort = (reason, message) => {
+      if (abortFn) abortFn(reason, message);
+    };
+    return promise;
+  }
+
+  _helperLogHasStart(logPath) {
+    if (!logPath) return false;
+    try {
+      if (!this._exists(logPath)) return false;
+      return String(this._readFile(logPath)).indexOf(HELPER_START_MARKER) >= 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
+   * v1.6.0：记录本次升级意图，供下次启动自检「到底升上了没有」。
+   * 落 tempRoot（与下载件同目录），不在 userData 新增任何文件。
+   */
+  writeUpdateIntent(info) {
+    try {
+      this._ensureDir(this.tempRoot);
+      const intentPath = path.join(this.tempRoot, UPDATE_INTENT_FILE);
+      const payload = {
+        expectedVersion: String((info && info.expectedVersion) || ''),
+        installerPath: String((info && info.installerPath) || ''),
+        logPath: String((info && info.logPath) || ''),
+        installDir: String((info && info.installDir) || ''),
+        mode: String((info && info.mode) || 'installer'),
+        committedAt: Date.now(),
+        notified: false,
+      };
+      fs.writeFileSync(intentPath, JSON.stringify(payload, null, 2), 'utf8');
+      return { ok: true, intentPath, intent: payload };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'intent-write-failed',
+        message: '无法记录升级意图：' + (err && err.message ? err.message : String(err)),
+      };
+    }
+  }
+
+  readUpdateIntent() {
+    const intentPath = path.join(this.tempRoot, UPDATE_INTENT_FILE);
+    try {
+      if (!this._exists(intentPath)) return { ok: false, reason: 'intent-missing' };
+      const data = JSON.parse(this._readFile(intentPath));
+      if (!data || !data.expectedVersion) return { ok: false, reason: 'intent-invalid' };
+      return { ok: true, intentPath, intent: data };
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'intent-invalid',
+        message: '升级意图文件无法解析：' + (err && err.message ? err.message : String(err)),
+      };
+    }
+  }
+
+  clearUpdateIntent() {
+    try {
+      this._removeFile(path.join(this.tempRoot, UPDATE_INTENT_FILE));
+      return { ok: true };
+    } catch (_) {
+      return { ok: false };
+    }
   }
 }
 
@@ -1290,4 +1472,10 @@ module.exports = {
   DOWNLOAD_TOTAL_MS,
   describeDownloadFailure,
   classifyFetchError,
+  // v1.6.0：助手启动回执与升级意图（供自测用例复用）
+  HELPER_START_TIMEOUT_MS,
+  HELPER_START_POLL_MS,
+  HELPER_START_MARKER,
+  UPDATE_INTENT_FILE,
+  UPDATE_INTENT_TTL_MS,
 };

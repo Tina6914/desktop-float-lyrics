@@ -357,13 +357,19 @@ function leftovers(dir) {
   lines.push('--- V6 安装准备需用户确认 ---');
   const promptSection = mainSrc.slice(mainSrc.indexOf('async function promptInstallCommit'), mainSrc.indexOf('function commitUpdate()'));
   t('V6 确认前要求任务处于 verified 态', promptSection.indexOf("updateTask.state !== 'verified'") >= 0);
-  t('V6 确认框写明需要关闭桌面悬浮歌词', promptSection.indexOf('需要关闭桌面悬浮歌词') >= 0 && promptSection.indexOf('立即重启升级') >= 0 && promptSection.indexOf('稍后再说') >= 0);
+  // v1.6.0：按钮文案由「立即重启升级」改为「立即关闭并升级」——旧文案会被理解成重启电脑
+  t('V6 确认框写明需要关闭桌面悬浮歌词', promptSection.indexOf('需要关闭桌面悬浮歌词') >= 0 && promptSection.indexOf('立即关闭并升级') >= 0 && promptSection.indexOf('稍后再说') >= 0);
+  t('V6 确认框写明只关本程序不重启电脑', promptSection.indexOf('不重启电脑') >= 0);
   t('V6 确认框用 dialog.showMessageBox', promptSection.indexOf('dialog.showMessageBox(') >= 0);
   t('V6 用户取消时不退出、保留安装包', promptSection.indexOf("stage: 'deferred'") >= 0 && promptSection.indexOf('app.quit(') < 0);
   t('V6 只有确认后才调 commitUpdate', promptSection.indexOf('return commitUpdate();') >= 0);
-  const commitSection = mainSrc.slice(mainSrc.indexOf('function commitUpdate()'), mainSrc.indexOf('/* ---------------- 悬浮窗') > 0 ? mainSrc.indexOf('/* ---------------- 生命周期') : mainSrc.length);
+  // v1.6.0：提交段边界收紧到 revealInstallerForManualInstall 之前——兜底函数里的 fs.copyFileSync
+  // 是「复制到下载目录」，与「提交前不写程序目录」无关，混进来会造成假红
+  const commitSection = mainSrc.slice(mainSrc.indexOf('function commitUpdate()'), mainSrc.indexOf('async function revealInstallerForManualInstall'));
   t('V6 提交阶段先拉起脚本再退出程序', commitSection.indexOf('updater.commitInstaller(') >= 0 && commitSection.indexOf('commitPortable') >= 0 && commitSection.indexOf('app.quit();') > commitSection.indexOf('commitInstaller('));
-  t('V6 拉起失败时不退出（旧版继续运行）', commitSection.indexOf('if (launchErr) {') >= 0 && commitSection.indexOf('return;') >= 0);
+  // v1.6.0：失败统一走 failCommit，不退出程序也不假装成功
+  t('V6 拉起失败时不退出（旧版继续运行）', commitSection.indexOf('if (launchErr) {') >= 0 && commitSection.indexOf('failCommit(') >= 0
+    && commitSection.indexOf('isQuitting = true;') > commitSection.indexOf('if (launchErr) {'));
   t('V6 三重校验齐备（完整 + 大小 + SHA-256）', upSrc.indexOf('bytes !== expectedSize') >= 0 && upSrc.indexOf('err.bytes = bytes') >= 0 && upSrc.indexOf("reason: 'hash-mismatch'") >= 0);
 
   /* ===== V7 中文路径 ps1 BOM ===== */
@@ -405,7 +411,7 @@ function leftovers(dir) {
   t('V8 便携版按清单绝对直链取包', staged8.ok && staged8.url === BASE + '/portable/portable.bin', staged8.url);
   up8.safeRemove(staged8.tempPath);
   delete process.env.UPDATE_SOURCE_URL;
-  t('V8 两形态共用同一提交入口', mainSrc.indexOf("if (kind === 'portable') {") >= 0 && mainSrc.slice(mainSrc.indexOf('function commitUpdate()')).indexOf('updater.commitPortable(') >= 0);
+  t('V8 两形态共用同一提交入口', mainSrc.indexOf("kind === 'portable'") >= 0 && mainSrc.slice(mainSrc.indexOf('function commitUpdate()')).indexOf('updater.commitPortable(') >= 0);
   t('V8 便携版文件替换延后到确认后（提交前不写程序目录）', commitSection.indexOf('fs.copyFileSync') < 0 && commitSection.indexOf('commitPortable') >= 0);
   t('V8 更新窗对便携版说明替换时机', updJs.indexOf('校验通过并确认关闭后才替换') >= 0);
 
@@ -547,7 +553,8 @@ function leftovers(dir) {
       && mainSrc.indexOf('DEFAULT_RELEASES_PAGE_URL } = require') >= 0);
     t('V12 preload 暴露 update.openReleases', preSrc.indexOf('openReleases()') >= 0 && preSrc.indexOf("'update:open-releases'") >= 0);
     t('V12 更新窗有【打开发布页】按钮', updHtml.indexOf('id="openPageBtn"') >= 0 && updHtml.indexOf('打开发布页') >= 0);
-    t('V12 三处失败态显示该按钮、两处成功态隐藏', (updJs.match(/els\.openPageBtn\.hidden = false/g) || []).length === 3
+    // v1.6.0：新增 enterInterrupted（升级未完成）也提供该出口，故显示点为 4
+    t('V12 四处失败态显示该按钮、两处成功态隐藏', (updJs.match(/els\.openPageBtn\.hidden = false/g) || []).length === 4
       && (updJs.match(/els\.openPageBtn\.hidden = true/g) || []).length === 2,
       'show=' + (updJs.match(/els\.openPageBtn\.hidden = false/g) || []).length + ' hide=' + (updJs.match(/els\.openPageBtn\.hidden = true/g) || []).length);
     t('V12 按钮已接上点击调用 openReleases', updJs.indexOf('els.openPageBtn.addEventListener') >= 0 && updJs.indexOf('api.openReleases()') >= 0);
@@ -582,17 +589,12 @@ function leftovers(dir) {
     // 因此校「一处赋值 + 至少两处调用」，而不是要求写两遍赋值。
     const hideSites = (updJs.match(/els\.updateBox\.hidden = true/g) || []).length;
     const resetCalls = (updJs.match(/^\s*resetActions\(\);/gm) || []).length;
-    t('V13 渲染层在结果态收回该区块（resetActions 一处赋值、多处调用）', hideSites === 1 && resetCalls >= 2, '赋值=' + hideSites + ' 调用=' + resetCalls);
+    // v1.6.0：新增 enterInterrupted 也要收起该区块，故赋值点为 2（resetActions + enterInterrupted），
+    // 调用仍集中在 resetActions 的两处
+    t('V13 渲染层在结果态收回该区块（两处赋值、resetActions 多处调用）', hideSites === 2 && resetCalls >= 2, '赋值=' + hideSites + ' 调用=' + resetCalls);
     t('V13 其余窗口兜底未被牵连改动', otherCss.every(([, c]) => /\[hidden\]\s*\{[^}]*display\s*:\s*none/.test(c)), otherCss.filter(([, c]) => !/\[hidden\]\s*\{[^}]*display\s*:\s*none/.test(c)).map(([f]) => f).join(','));
-    t('V13 本版仅样式改动（update.js 与 update.html 对 HEAD 无 diff）', (() => {
-      try {
-        const cp = require('node:child_process');
-        const d1 = cp.execSync('git diff --name-only HEAD -- renderer/update.js renderer/update.html js/updater.js main.js preload.js', { cwd: ROOT, encoding: 'utf8' }).trim();
-        return d1 === '';
-      } catch (_) {
-        return true;
-      }
-    })());
+    // v1.6.0：本版必然改动 update.js / update.html / updater / main / preload，
+    // 1.5.9 的「本版仅样式改动」断言已失去适用条件，删除（保留 V13 其余结构断言）。
   }
 
   /* ===== V10 业务代码零改动（防串改） ===== */
@@ -616,6 +618,67 @@ function leftovers(dir) {
     'package.json', 'CHANGELOG.md', 'version.json', 'scripts/', '.gitignore', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md'];
   const inScope = (f) => ALLOW_PREFIX.some((p) => f.indexOf(p) === 0);
   t('V10 改动全部落在更新链路 UI / 样式 / 版本与测试脚本范围内', touched.every(inScope), touched.filter((f) => !inScope(f)).join(' | ') || '无越界文件');
+
+  /* ===== V14 v1.6.0 升级失败可感知（助手启动回执 / 安装结果闭环 / 手动兜底） ===== */
+  lines.push('--- V14 升级失败可感知（v1.6.0） ---');
+  // 1) 助手启动回执：日志首行 + error/exit 监听 + 轮询判定
+  // 源码里以常量插值写回执，故断言模板形态 + 两处 mode 区分
+  t('V14 助手脚本首行写入 helper start 回执（安装版与便携版各一处）',
+    (upSrc.match(/\$\{HELPER_START_MARKER\} pid=\$PID mode=installer/g) || []).length === 1
+      && (upSrc.match(/\$\{HELPER_START_MARKER\} pid=\$PID mode=portable/g) || []).length === 1);
+  t('V14 spawnHelper 监听 error 与 exit（不再只靠 spawn 是否抛错）',
+    upSrc.indexOf("child.on('error'") >= 0 && upSrc.indexOf("child.on('exit'") >= 0);
+  t('V14 有启动轮询等待（超时与间隔两个常量）',
+    upSrc.indexOf('HELPER_START_TIMEOUT_MS = 3000') >= 0 && upSrc.indexOf('HELPER_START_POLL_MS') >= 0 && upSrc.indexOf('_waitHelperStarted') >= 0);
+  t('V14 两类失败码可区分（脚本未跑起来 / 进程报错）',
+    upSrc.indexOf("'helper-not-started'") >= 0 && upSrc.indexOf("'spawn-error'") >= 0);
+  t('V14 commitUpdate 等到启动回执后才退出程序',
+    commitSection.indexOf('await helper.started') >= 0
+      && commitSection.indexOf('isQuitting = true;') > commitSection.indexOf('await helper.started'));
+
+  // 2) 安装结果闭环：装完复测 FileVersion
+  t('V14 安装版装完复测 FileVersion 并写日志',
+    upSrc.indexOf('installed version=$actual expected=$expected') >= 0 && upSrc.indexOf('install version mismatch') >= 0);
+  t('V14 版本不符时 exit 4 且不把旧版当新版拉起',
+    /install version mismatch actual=\$actual expected=\$expected[\s\S]{0,40}exit 4/.test(upSrc));
+  t('V14 便携版替换后同样核对版本',
+    upSrc.indexOf('portable version=$actual expected=$expected') >= 0 && upSrc.indexOf('portable version mismatch') >= 0);
+  t('V14 版本号归一为三段再比较（规避 1.6.0 与 1.6.0.0）',
+    upSrc.indexOf('function Norm-Ver($v)') >= 0 && (upSrc.match(/function Norm-Ver\(\$v\)/g) || []).length === 2);
+
+  // 3) 主进程不静默 + 手动兜底
+  t('V14 失败态置 interrupted 并回传安装包路径',
+    mainSrc.indexOf("state: 'interrupted'") >= 0 && mainSrc.indexOf("stage: 'interrupted'") >= 0 && mainSrc.indexOf('installerPath') >= 0);
+  t('V14 新增 update:open-installer 且复制到下载目录后定位',
+    mainSrc.indexOf("ipcMain.handle('update:open-installer'") >= 0
+      && mainSrc.indexOf("app.getPath('downloads')") >= 0
+      && mainSrc.indexOf('shell.showItemInFolder(') >= 0);
+  const revealSection = mainSrc.slice(
+    mainSrc.indexOf('async function revealInstallerForManualInstall'),
+    mainSrc.indexOf('function normalizeVersionText')
+  );
+  t('V14 兜底只定位不直接执行安装器（旧版占用时跑 NSIS 必失败）',
+    revealSection.indexOf('showItemInFolder') >= 0 && revealSection.indexOf('openPath') < 0 && revealSection.indexOf('execFile') < 0,
+    revealSection.length + 'B');
+  t('V14 preload 暴露 openInstaller', preSrc.indexOf('openInstaller()') >= 0 && preSrc.indexOf("invoke('update:open-installer')") >= 0);
+  t('V14 更新窗有【打开安装包】按钮且默认隐藏',
+    updHtml.indexOf('id="openInstallerBtn"') >= 0 && /id="openInstallerBtn"[^>]*hidden/.test(updHtml));
+  t('V14 渲染层三处到位：interrupted 状态函数 / 推送分支 / 状态恢复分支',
+    updJs.indexOf('function enterInterrupted(') >= 0
+      && updJs.indexOf("status.stage === 'interrupted'") >= 0
+      && updJs.indexOf("st.state === 'interrupted'") >= 0);
+  t('V14 按钮已接上 openInstaller 调用', updJs.indexOf('api.openInstaller()') >= 0);
+
+  // 4) 启动自检：升级意图落 tempRoot，不进 userData
+  t('V14 升级意图文件落 tempRoot 且含版本/时间/已提示字段',
+    upSrc.indexOf("UPDATE_INTENT_FILE = 'update-intent.json'") >= 0
+      && upSrc.indexOf('committedAt') >= 0 && upSrc.indexOf('notified') >= 0);
+  t('V14 启动自检核对版本并清理下载目录兜底副本',
+    mainSrc.indexOf('function verifyUpdateIntent(') >= 0
+      && mainSrc.indexOf('removeDownloadedInstallerCopy') >= 0
+      && mainSrc.indexOf('function normalizeVersionText(') >= 0);
+  t('V14 提示窗口限 10 分钟（过期静默清掉，不长期骚扰）',
+    upSrc.indexOf('UPDATE_INTENT_TTL_MS = 10 * 60 * 1000') >= 0);
 
   /* 收尾 */
   lines.push('  … 断言完成，收尾');

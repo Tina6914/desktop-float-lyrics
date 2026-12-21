@@ -43,9 +43,11 @@ const { app, BrowserWindow } = require('electron');
 app.setPath('userData', tempUserData);
 app.commandLine.appendSwitch('disable-gpu');
 
-const PORT = SCENARIO === 'trunc' ? 8796 : SCENARIO === 'latest' ? 8797 : 8795;
+const PORT = SCENARIO === 'trunc' ? 8796 : SCENARIO === 'latest' ? 8797 : SCENARIO === 'interrupted' ? 8798 : 8795;
 // latest 场景没有可点的「立即更新」，只验结果态的界面显隐
 const IS_RESULT_ONLY = SCENARIO === 'latest';
+// v1.6.0：升级未能启动态——注入主进程推送的 interrupted 状态，验「不静默 + 有手动兜底入口」
+const IS_INTERRUPTED = SCENARIO === 'interrupted';
 const PKG = Buffer.alloc(2 * 1024 * 1024, 5);
 const PKG_SHA = crypto.createHash('sha256').update(PKG).digest('hex');
 const PKG_NAME = SCENARIO === 'trunc' ? 'setup.bin' : 'nope.bin';
@@ -102,7 +104,7 @@ let failNextManifest = false;
 const server = http.createServer((req, res) => {
   const key = req.method + ' ' + String(req.url || '').split('?')[0];
   reqLog.push(key);
-  if (key === 'GET /bad/version.json' || key === 'GET /trunc/version.json') {
+  if (key === 'GET /bad/version.json' || key === 'GET /trunc/version.json' || key === 'GET /interrupted/version.json') {
     const manifest = {
       version: LATEST,
       changelog: CHANGELOG,
@@ -268,8 +270,21 @@ async function runAll() {
   }, 15000, 300);
   t('A 更新窗完成首屏检查并进入结果态', !!settled, settled || '仍停留在检查中');
 
+  // v1.6.0：interrupted 场景——先注入主进程「助手没起来」时推送的状态，再读 DOM。
+  // 这条状态由 commitUpdate 的失败分支发出，界面必须据此收起升级区块并亮出【打开安装包】。
+  if (IS_INTERRUPTED) {
+    win.webContents.send('update:status', {
+      stage: 'interrupted',
+      reason: 'helper-not-started',
+      message: '安装助手未在 3 秒内启动（可能被安全软件拦截或系统策略阻止）',
+      installerPath:
+        'C:/Users/test/AppData/Local/Temp/desktop-float-lyrics-update/dfl-installer-1-floatlyrics-1.6.0-setup.exe',
+    });
+    await delay(800);
+  }
+
   const view = await win.webContents.executeJavaScript(
-    "(function(){var g=function(i){var e=document.getElementById(i);return e?{text:e.textContent,hidden:e.hidden,disabled:e.disabled,cls:e.className}:null;};var dp=function(i){var e=document.getElementById(i);return e?getComputedStyle(e).display:'NOEL';};var sh=function(i){var e=document.getElementById(i);return e?e.getClientRects().length>0:false;};var d=document.getElementById('logDetails');return {cur:g('currentVersion'),curVer:g('curVer'),latestVer:g('latestVer'),changelog:g('changelog'),summary:g('updateSummary'),logOpen:d?d.open:null,pkgInfo:g('pkgInfo'),status:g('statusText'),err:g('errorBox'),updateBtn:g('updateBtn'),laterBtn:g('laterBtn'),boxHidden:(document.getElementById('updateBox')||{}).hidden,boxDisplay:dp('updateBox'),curVerDisplay:dp('curVer'),summaryDisplay:dp('updateSummary'),logDisplay:dp('logDetails'),boxShown:sh('updateBox'),curVerShown:sh('curVer'),summaryShown:sh('updateSummary'),logShown:sh('logDetails'),errShown:sh('errorBox'),openShown:sh('openPageBtn')};})()"
+    "(function(){var g=function(i){var e=document.getElementById(i);return e?{text:e.textContent,hidden:e.hidden,disabled:e.disabled,cls:e.className}:null;};var dp=function(i){var e=document.getElementById(i);return e?getComputedStyle(e).display:'NOEL';};var sh=function(i){var e=document.getElementById(i);return e?e.getClientRects().length>0:false;};var d=document.getElementById('logDetails');return {cur:g('currentVersion'),curVer:g('curVer'),latestVer:g('latestVer'),changelog:g('changelog'),summary:g('updateSummary'),logOpen:d?d.open:null,pkgInfo:g('pkgInfo'),status:g('statusText'),err:g('errorBox'),updateBtn:g('updateBtn'),laterBtn:g('laterBtn'),boxHidden:(document.getElementById('updateBox')||{}).hidden,boxDisplay:dp('updateBox'),curVerDisplay:dp('curVer'),summaryDisplay:dp('updateSummary'),logDisplay:dp('logDetails'),boxShown:sh('updateBox'),curVerShown:sh('curVer'),summaryShown:sh('updateSummary'),logShown:sh('logDetails'),errShown:sh('errorBox'),openShown:sh('openPageBtn'),instBtn:g('openInstallerBtn'),instShown:sh('openInstallerBtn')};})()"
   );
   const localVer = app.getVersion();
   if (IS_RESULT_ONLY) {
@@ -284,6 +299,31 @@ async function runAll() {
     t('B 顶部当前版本按本地版本渲染 v' + localVer, !!(view.cur && String(view.cur.text).indexOf(localVer) >= 0), JSON.stringify(view.cur));
     t('B 立即更新按钮隐藏、以后再说可见', !!(view.updateBtn && view.updateBtn.hidden === true && view.laterBtn && view.laterBtn.hidden === false),
       JSON.stringify({ updateBtn: view.updateBtn && view.updateBtn.hidden, laterBtn: view.laterBtn && view.laterBtn.hidden }));
+  } else if (IS_INTERRUPTED) {
+    /* v1.6.0 回归点：助手没跑起来时不能静默——状态要说清「旧版还在」，并把已校验的
+       安装包兜底入口亮出来，避免用户面对「点了升级、程序关了、版本没变」而无路可走。 */
+    t('B 状态行报「升级未完成，旧版继续运行」',
+      !!(view.status && String(view.status.text).indexOf('升级未完成') >= 0 && String(view.status.text).indexOf('旧版继续运行') >= 0),
+      JSON.stringify(view.status));
+    t('B 状态行带 error 样式（窗内提示，不弹原生框）', !!(view.status && /error/.test(String(view.status.cls))), JSON.stringify(view.status && view.status.cls));
+    t('B 错误说明含具体原因（被安全软件拦截一类）',
+      !!(view.err && view.err.hidden === false && String(view.err.text).indexOf('安全软件') >= 0),
+      JSON.stringify(String((view.err || {}).text || '').slice(0, 120)));
+    t('B 错误说明写明安装包已保留的完整路径',
+      !!(view.err && String(view.err.text).indexOf('dfl-installer-1-floatlyrics-1.6.0-setup.exe') >= 0),
+      'has_path=' + !!(view.err && String(view.err.text).indexOf('setup.exe') >= 0));
+    t('B 错误说明给出「先退出再双击」的下一步',
+      !!(view.err && String(view.err.text).indexOf('先退出桌面悬浮歌词') >= 0));
+    t('B 【打开安装包】按钮真的渲染出来（不是只改 hidden 属性）',
+      view.instShown === true && !!(view.instBtn && view.instBtn.hidden === false),
+      'shown=' + view.instShown + ' hidden=' + (view.instBtn && view.instBtn.hidden));
+    t('B 升级区块收起、立即更新按钮隐藏（不重复提交）',
+      view.boxHidden === true && view.boxShown === false && view.curVerShown === false && view.summaryShown === false
+        && !!(view.updateBtn && view.updateBtn.hidden === true),
+      JSON.stringify({ boxHidden: view.boxHidden, boxShown: view.boxShown, updateBtnHidden: view.updateBtn && view.updateBtn.hidden }));
+    t('B 同时保留【打开发布页】与【以后再说】两条出口',
+      view.openShown === true && !!(view.laterBtn && view.laterBtn.hidden === false),
+      JSON.stringify({ open: view.openShown, later: view.laterBtn && view.laterBtn.hidden }));
   } else {
   t('B 当前版本按运行环境本地版本渲染 v' + localVer, !!(view.cur && String(view.cur.text).indexOf(localVer) >= 0), JSON.stringify(view.cur));
   t('B 最新版本渲染为 v' + LATEST, !!(view.latestVer && view.latestVer.text === 'v' + LATEST), JSON.stringify(view.latestVer));
@@ -311,7 +351,7 @@ async function runAll() {
 
   /* ---------------- 点击「立即更新」→ 下载失败 ---------------- */
   const winCountBefore = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed()).length;
-  if (!IS_RESULT_ONLY) {
+  if (!IS_RESULT_ONLY && !IS_INTERRUPTED) {
   await win.webContents.executeJavaScript("document.getElementById('updateBtn').click()");
   const after = await waitFor(async () => {
     const v = await win.webContents.executeJavaScript(

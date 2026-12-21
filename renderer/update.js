@@ -33,6 +33,8 @@ const els = {
   retryBtn: document.getElementById('retryBtn'),
   // v1.5.8 修订：检查 / 下载失败时的手动兜底入口（打开官方发布页）
   openPageBtn: document.getElementById('openPageBtn'),
+  // v1.6.0：升级未能启动时的手动兜底入口（把安装包放到下载文件夹并选中）
+  openInstallerBtn: document.getElementById('openInstallerBtn'),
   laterBtn: document.getElementById('laterBtn'),
   updateBtn: document.getElementById('updateBtn'),
 };
@@ -128,6 +130,7 @@ function resetActions() {
   els.updateBtn.hidden = true;
   els.retryBtn.hidden = true;
   els.openPageBtn.hidden = true;
+  if (els.openInstallerBtn) els.openInstallerBtn.hidden = true;
   els.laterBtn.hidden = true;
   hideProgress();
 }
@@ -243,6 +246,29 @@ function enterPreparing() {
   setStatus('正在关闭程序并安装新版本…', 'preparing');
 }
 
+/**
+ * v1.6.0：升级没能启动时的状态（助手未跑起来 / 被安全软件拦截 / 拉起即失败）。
+ * 不静默、不假装成功：明确告知旧版仍在运行、安装包在哪、下一步怎么做。
+ */
+function enterInterrupted(res) {
+  setBusy(false);
+  hideProgress();
+  els.updateBox.hidden = true;
+  els.updateBtn.hidden = true;
+  els.retryBtn.hidden = true;
+  els.openPageBtn.hidden = false;
+  if (els.openInstallerBtn) els.openInstallerBtn.hidden = false;
+  els.laterBtn.hidden = false;
+  setStatus('升级未完成，旧版继续运行', 'error');
+  const savedPath = res && res.installerPath ? res.installerPath : '';
+  const reason = (res && res.message) || '安装助手未能启动';
+  showError(
+    reason +
+      (savedPath ? '\n安装包已保留：' + savedPath : '') +
+      '\n点击【打开安装包】会把它放到「下载」文件夹并选中；先退出桌面悬浮歌词，再双击该文件完成安装。'
+  );
+}
+
 async function loadSource() {
   try {
     if (!window.lyricsAPI || !window.lyricsAPI.update) return;
@@ -340,6 +366,11 @@ async function restoreState() {
     enterVerified(st.result || {});
     return st;
   }
+  // v1.6.0：升级没能启动（关窗重开也要能看到，不能退回成普通失败态）
+  if (st.state === 'interrupted') {
+    enterInterrupted(Object.assign({}, st.lastStatus || {}, st.result || {}));
+    return st;
+  }
   if (st.state === 'failed') {
     enterFailed(st.result || st.lastStatus || {});
     return st;
@@ -362,6 +393,34 @@ document.addEventListener('DOMContentLoaded', () => {
     const api = window.lyricsAPI && window.lyricsAPI.update;
     if (api && typeof api.openReleases === 'function') api.openReleases();
   });
+
+  // v1.6.0：升级未完成时的手动兜底——把已校验的安装包放到「下载」文件夹并选中
+  if (els.openInstallerBtn) {
+    els.openInstallerBtn.addEventListener('click', async () => {
+      const api = window.lyricsAPI && window.lyricsAPI.update;
+      if (!api || typeof api.openInstaller !== 'function') {
+        showError('更新接口未就绪，请重启程序后重试');
+        return;
+      }
+      let res;
+      try {
+        res = await api.openInstaller();
+      } catch (err) {
+        res = { ok: false, message: err && err.message ? err.message : String(err) };
+      }
+      if (res && res.ok) {
+        setStatus('已定位到安装包，退出本程序后双击安装', 'error');
+        showError(
+          (res.message || '安装包已放到下载文件夹') +
+            '\n位置：' +
+            res.path +
+            '\n先退出桌面悬浮歌词，再双击该文件完成安装。'
+        );
+      } else if (res && res.message) {
+        showError(res.message);
+      }
+    });
+  }
 
   // v1.5.8 纠偏（r92）：原 chooseSourceBtn「在设置中修改更新源」监听已删除——
   // 更新来源固定为官方服务器，界面无需任何跳过去改源的入口。
@@ -387,6 +446,11 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       if (status.stage === 'preparing') {
         enterPreparing();
+        return;
+      }
+      // v1.6.0：助手没起来——不退出程序，明确报「升级未完成」并给手动安装入口
+      if (status.stage === 'interrupted') {
+        enterInterrupted(status);
         return;
       }
       if (status.stage === 'failed') {

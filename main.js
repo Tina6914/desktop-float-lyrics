@@ -10,7 +10,7 @@ const { SettingsStore, DEFAULT_RELEASES_PAGE_URL } = require('./js/settings');
 const { LibraryIndex } = require('./js/library');
 const { PipelineManager } = require('./js/pipeline');
 const { LyricsCache } = require('./js/lyrics-cache');
-const { Updater } = require('./js/updater');
+const { Updater, UPDATE_INTENT_TTL_MS } = require('./js/updater');
 
 process.on('uncaughtException', (err) => {
   const text = `[${new Date().toISOString()}] uncaughtException: ${err && err.stack ? err.stack : String(err)}\n`;
@@ -875,9 +875,10 @@ async function promptInstallCommit() {
     message: '需要关闭桌面悬浮歌词才能完成更新',
     detail:
       '新版本 v' + String(info.latestVersion || '') + '：' + String(info.summary || '修复若干问题并优化使用体验') + '\n' +
-      '安装包已下载并通过文件大小与 SHA-256 校验。点击「立即重启升级」将自动关闭当前程序并开始安装；\n' +
+      // v1.6.0：旧文案「立即重启」会被理解成重启电脑，实际只结束本程序，明确写清
+      '安装包已下载并通过文件大小与 SHA-256 校验。点击「立即关闭并升级」只关闭桌面悬浮歌词（不重启电脑）并开始安装；\n' +
       '歌词缓存、曲库配置与全部设置都会被保留。点击「稍后再说」则继续使用当前版本，可随时再升级。',
-    buttons: ['立即重启升级', '稍后再说'],
+    buttons: ['立即关闭并升级', '稍后再说'],
     defaultId: 0,
     cancelId: 1,
     noLink: true,
@@ -907,12 +908,18 @@ async function promptInstallCommit() {
  * 安装版走 NSIS 静默覆盖安装、便携版走文件替换，两者都等助手脚本落地后才退出；
  * 拉起失败时不退出，旧版继续运行。
  */
-function commitUpdate() {
+async function commitUpdate() {
   if (!updater || !updateTask || updateTask.state !== 'verified') {
     return { ok: false, reason: 'not-verified', message: '安装包尚未下载并校验完成，无法进入安装准备' };
   }
   const kind = updateTask.kind;
   const staged = updateTask.staged || {};
+  const info = updateTask.info || {};
+  const expectedVersion = String(info.latestVersion || '');
+  const portable = kind === 'portable';
+  const originalExe = process.env.PORTABLE_EXECUTABLE_FILE || app.getPath('exe');
+  const installDir = path.dirname(portable ? originalExe : app.getPath('exe'));
+  const installerPath = String(staged.tempPath || '');
 
   try {
     if (settings) settings.save();
@@ -922,45 +929,208 @@ function commitUpdate() {
 
   sendUpdateStatus({ stage: 'preparing', message: '正在关闭程序并准备安装…' });
 
-  setTimeout(() => {
-    let launchErr = null;
+  // v1.6.0：失败一律走这里——不退出、改报「升级未完成」，并把已校验的安装包路径交给界面
+  const failCommit = (reason, message) => {
+    const result = { ok: false, reason, message, canRetry: true, installerPath };
+    updateTask = Object.assign({}, updateTask, { state: 'interrupted', result });
+    sendUpdateStatus({ stage: 'interrupted', reason, message, installerPath });
+    return { ok: false, reason, message, installerPath };
+  };
+
+  // 给界面一帧时间显示「准备中」
+  await new Promise((resolve) => setTimeout(resolve, 900));
+
+  let helper = null;
+  let launchErr = null;
+  try {
+    const pid = process.pid;
+    if (portable) {
+      helper = updater.commitPortable({ tempPath: installerPath, originalExe, pid, expectedVersion });
+    } else {
+      helper = updater.commitInstaller({ tempPath: installerPath, installDir, exeName: path.basename(originalExe), pid, expectedVersion });
+    }
+  } catch (err) {
+    launchErr = err;
+  }
+
+  if (launchErr) {
+    return failCommit('launch-failed', '启动安装程序失败：' + (launchErr.message || launchErr));
+  }
+
+  // v1.6.0：等助手自证启动（日志首行 helper start）。写不出来就说明脚本根本没跑——
+  // 1.5.9 现场就是这样静默失败的：程序退了、版本没变、日志零行。
+  const started =
+    helper && helper.started
+      ? await helper.started
+      : { ok: false, reason: 'no-receipt', message: '安装助手没有返回启动回执' };
+  if (!started.ok) {
+    return failCommit(started.reason || 'helper-not-started', started.message || '安装助手未能启动');
+  }
+
+  // 记账：下次启动核对是否真的升上去了（tempRoot，不写 userData）
+  try {
+    updater.writeUpdateIntent({
+      expectedVersion,
+      installerPath,
+      logPath: (helper && helper.logPath) || '',
+      installDir,
+      mode: kind,
+    });
+  } catch (_) {
+    /* 记不下也不阻断升级：脚本已在跑 */
+  }
+
+  isQuitting = true;
+  if (pipeline) {
     try {
-      const pid = process.pid;
-      if (kind === 'portable') {
-        const originalExe = process.env.PORTABLE_EXECUTABLE_FILE || app.getPath('exe');
-        updater.commitPortable({ tempPath: staged.tempPath, originalExe, pid });
-      } else {
-        const installDir = path.dirname(app.getPath('exe'));
-        const exeName = path.basename(app.getPath('exe'));
-        updater.commitInstaller({ tempPath: staged.tempPath, installDir, exeName, pid });
-      }
-    } catch (err) {
-      launchErr = err;
+      pipeline.shutdown();
+    } catch (_) {
+      /* ignore */
     }
-
-    if (launchErr) {
-      // 启动安装程序失败：保留旧版继续运行，不退出
-      updateTask = Object.assign({}, updateTask, {
-        state: 'failed',
-        result: { ok: false, reason: 'launch-failed', message: '启动安装程序失败，旧版继续运行', canRetry: true },
-      });
-      sendUpdateStatus({ stage: 'error', message: '启动安装程序失败：' + (launchErr.message || launchErr) });
-      return;
-    }
-
-    isQuitting = true;
-    if (pipeline) {
-      try {
-        pipeline.shutdown();
-      } catch (_) {
-        /* ignore */
-      }
-    }
-    teardownBridge();
-    app.quit();
-  }, 900);
+  }
+  teardownBridge();
+  app.quit();
 
   return { ok: true, stage: 'preparing', mode: kind, message: '正在关闭程序并安装新版本…' };
+}
+
+/**
+ * v1.6.0：升级没能启动时的手动兜底——把已通过三重校验的安装包另存到「下载」文件夹
+ * （用户认识的位置、规范文件名），再用资源管理器选中它。
+ *
+ * 为什么不直接执行安装器：旧版还在跑，NSIS 覆盖安装会因文件占用失败（1.5.8 修过的老问题）。
+ * 也不定位 %TEMP%：普通用户既不知道临时目录在哪，也不敢双击里面带时间戳的 exe。
+ */
+async function revealInstallerForManualInstall() {
+  const staged = (updateTask && updateTask.staged) || {};
+  const src = String(staged.tempPath || '');
+  if (!src || !fs.existsSync(src)) {
+    return { ok: false, reason: 'no-package', message: '安装包已不在，请重新点击【检查更新】下载' };
+  }
+  const version = String((updateTask && updateTask.info && updateTask.info.latestVersion) || '') || 'unknown';
+  try {
+    const dir = app.getPath('downloads');
+    fs.mkdirSync(dir, { recursive: true });
+    const targetPath = path.join(dir, '桌面悬浮歌词-' + version + '-setup.exe');
+
+    let same = false;
+    if (fs.existsSync(targetPath)) {
+      try {
+        const srcSize = fs.statSync(src).size;
+        const dstSize = fs.statSync(targetPath).size;
+        if (srcSize === dstSize) {
+          const canHash = updater && typeof updater._sha256 === 'function';
+          const srcHash = canHash ? updater._sha256(src) : '';
+          const dstHash = canHash ? updater._sha256(targetPath) : '';
+          // 同步哈希可用则按内容判重；拿不到哈希时按「同名同大小」视为同一件，避免重复复制 78 MB
+          same = typeof srcHash === 'string' && typeof dstHash === 'string' && srcHash && dstHash ? srcHash === dstHash : true;
+        }
+      } catch (_) {
+        same = false;
+      }
+    }
+
+    let copied = false;
+    if (!same) {
+      fs.copyFileSync(src, targetPath);
+      copied = true;
+    }
+    try {
+      shell.showItemInFolder(targetPath);
+    } catch (_) {
+      /* 定位失败不影响复制结果，路径已回传给界面 */
+    }
+    return {
+      ok: true,
+      copied,
+      path: targetPath,
+      folder: dir,
+      message: copied ? '安装包已放到下载文件夹' : '安装包已在下载文件夹',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: 'copy-failed',
+      message: '无法把安装包放到下载文件夹：' + (err && err.message ? err.message : String(err)),
+      source: src,
+    };
+  }
+}
+
+function normalizeVersionText(v) {
+  return String(v || '').split('.').slice(0, 3).join('.');
+}
+
+/** 升级成功后清掉下载文件夹里那份兜底副本，不留 78 MB 垃圾 */
+function removeDownloadedInstallerCopy(intent) {
+  try {
+    const version = String((intent && intent.expectedVersion) || '');
+    if (!version) return;
+    const target = path.join(app.getPath('downloads'), '桌面悬浮歌词-' + version + '-setup.exe');
+    if (fs.existsSync(target)) fs.rmSync(target, { force: true });
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+/**
+ * v1.6.0：启动自检。上次点过「立即关闭并升级」就把意图记在 tempRoot，这里核实真的升上去了：
+ * 版本已变 → 清意图 + 删下载目录兜底副本；
+ * 未变且仍在 10 分钟窗口内 → 提示一次「升级未完成」并给【打开安装包】；
+ * 过期或已提示过 → 静默处理，不长期骚扰。
+ */
+function verifyUpdateIntent() {
+  if (!updater) return null;
+  const got = updater.readUpdateIntent();
+  if (!got.ok) return null;
+  const intent = got.intent || {};
+  const expected = String(intent.expectedVersion || '');
+  const actual = String(app.getVersion() || '');
+
+  if (normalizeVersionText(actual) === normalizeVersionText(expected)) {
+    updater.clearUpdateIntent();
+    removeDownloadedInstallerCopy(intent);
+    return { ok: true, verified: true, expected, actual };
+  }
+
+  const age = Date.now() - Number(intent.committedAt || 0);
+  if (!(age >= 0) || age > UPDATE_INTENT_TTL_MS) {
+    updater.clearUpdateIntent();
+    return { ok: true, verified: false, expected, actual, silent: true };
+  }
+  if (intent.notified) {
+    return { ok: true, verified: false, expected, actual, silent: true };
+  }
+
+  try {
+    fs.writeFileSync(got.intentPath, JSON.stringify(Object.assign({}, intent, { notified: true }), null, 2), 'utf8');
+  } catch (_) {
+    /* ignore */
+  }
+
+  const installer = String(intent.installerPath || '');
+  const detail =
+    '期望版本 v' + expected + ' 没有生效，当前仍是 v' + actual + '。\n' +
+    (installer ? '安装包已通过校验并保留：' + installer + '\n' : '') +
+    '点击【打开安装包】会把它放到「下载」文件夹并选中，退出本程序后双击即可完成安装。';
+  setTimeout(() => {
+    dialog
+      .showMessageBox({
+        type: 'warning',
+        title: '升级未完成',
+        message: '升级未完成，当前仍为 v' + actual,
+        detail,
+        buttons: ['打开安装包', '稍后处理'],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+      })
+      .then((res) => {
+        if (res && res.response === 0) revealInstallerForManualInstall();
+      })
+      .catch(() => {});
+  }, 1500);
+  return { ok: true, verified: false, expected, actual, notified: true };
 }
 
 /* ---------------- 设置窗口（v1.4） ---------------- */
@@ -1374,6 +1544,9 @@ if (!gotLock) {
     }
   });
 
+  // v1.6.0：升级未完成时的手动兜底——把通过校验的安装包放到「下载」文件夹并选中
+  ipcMain.handle('update:open-installer', async () => revealInstallerForManualInstall());
+
   // v1.4：读取 / 写入「关闭窗口行为」。不传 value 即读取；写入时由 SettingsStore 归一化非法值
   ipcMain.handle('settings:close-action', (_event, value) => {
     if (!settings) return { ok: false, reason: 'not-ready', action: 'tray' };
@@ -1452,9 +1625,14 @@ if (!gotLock) {
       closePrompt: () => closePrompt(),
     });
 
-    createWindow();
+createWindow();
     createTray();
     startBridge();
+
+    // v1.6.0：上次点过「立即关闭并升级」的话，核实版本是否真的变了（未变则提示一次）
+    setTimeout(() => {
+      verifyUpdateIntent();
+    }, 2000);
 
     // v1.2：启动后延迟、异步检查更新（不阻塞主界面；不静默下载、不静默安装）
     setTimeout(() => {
