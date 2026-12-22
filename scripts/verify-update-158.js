@@ -622,7 +622,9 @@ function leftovers(dir) {
   // 再要求「四个文件都出现在改动清单」会把正常的补丁版判成失败。改为「改动只能落在允许范围内」。
   const ALLOW_PREFIX = ['renderer/update.', 'renderer/settings.', 'js/updater.js', 'js/settings.js', 'main.js', 'preload.js',
     'package.json', 'CHANGELOG.md', 'version.json', 'scripts/', '.gitignore', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md', '更新分发'];
-  const inScope = (f) => ALLOW_PREFIX.some((p) => f.indexOf(p) === 0);
+  // v1.6.2：每版都会新增按版本命名的中文工作文档（如 `v1.6.2-空版本-工作文档.md`）。
+  // 工作文档是过程物料、非产品改动，按后缀放行，避免逐版往白名单里钉文件名。
+  const inScope = (f) => ALLOW_PREFIX.some((p) => f.indexOf(p) === 0) || /-工作文档\.md$/.test(f);
   t('V10 改动全部落在更新链路 UI / 样式 / 版本与测试脚本范围内', touched.every(inScope), touched.filter((f) => !inScope(f)).join(' | ') || '无越界文件');
 
   /* ===== V14 v1.6.0 升级失败可感知（助手启动回执 / 安装结果闭环 / 手动兜底） ===== */
