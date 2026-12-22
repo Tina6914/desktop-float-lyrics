@@ -1,3 +1,30 @@
+## v1.6.3
+
+### 🩺 修复：升级时安装助手被「静默拉起失败」——cmd 中继 + wscript 兜底
+
+- **背景**（1.6.1 实机升 1.6.2 的现场）：安装包已完整下载（78,446,630 B，哈希与产物一致）、助手脚本已写盘（BOM 在位、语法无误），但 `dfl-update.log` 一行都没有、安装目录零写入，界面报「安装助手进程提前退出（code=0, signal=null）」并误标成「下载不完整」。
+- **根因（实测，非推测）**：`spawnHelper()` 用 `detached: true` 拉起 `powershell.exe`。`detached` 让子进程以「无控制台」方式创建，而 powershell 是控制台子系统程序，缺控制台时约 160 ms 内以 code=0 正常退出且**脚本一行不执行**。对照实验里唯一变量就是 `detached`：去掉它脚本能跑完，保留它必然空退；父进程存活与否、有没有 `-WindowStyle Hidden`、是否 8.3 短名、杀软拦截、下载完整性全部排除。
+- **改法（两条通道）**：主路径改为 `cmd.exe /c start "" /b powershell.exe …` 中继——中继自己 60–80 ms 就退出，但它已经把 powershell 交给系统正常创建，父进程随即退出也不影响；`spawn` 同步抛错或 `error` 事件时自动改用 `wscript.exe` + VBS（`sh.Run "<命令>", 0, False`，隐藏窗口、不等待）兜底。VBS 以 UTF-16LE + BOM 落盘，中文路径不会按 ANSI 解码乱码。
+- **`exit` 不再当失败判据**：中继进程几十毫秒即正常退出属于设计行为，旧代码会把它立刻误报成「提前退出」。现在 `exit` 只写日志留痕，成败交给日志握手（首行 `helper start`）与总超时判定。
+- **握手超时 3 s → 5 s**：powershell 冷启动约 600 ms，余量留给杀软扫描。
+- **清历史日志**：两处 commit 在写助手脚本前先删 `dfl-update.log`。旧日志里残留的 `helper start` 会让新一次握手误判成功（跨版本累积时尤其明显）。
+- **诊断留痕**：助手首行日志补 `ps=<PowerShell 版本> host=<宿主名>`；首行同时记录 `mode`/`expected`，便于区分「脚本没跑」和「脚本跑了但失败」。
+- **文案纠正**：助手类失败（`helper-not-started`/`helper-exit`/`spawn-error`/`launch-failed`/`no-receipt`）不再套用「下载不完整，旧版继续运行」，改走「安装助手未能启动，旧版继续运行」，保留【打开安装包】【重试下载】【打开发布页】等一键动作，并显示助手日志绝对路径（日志为空即说明脚本没执行）。
+
+### 保留
+
+- 下载链路（Range 续传、按体积给足时长、停滞 20 秒、跨 App 重启续传、三重校验、失败态【复制下载链接】）与 v1.6.2 完全一致，本版只动「拉起助手 + 失败态分流」。
+- 更新源仍为内置官方 `releases/latest`，用户侧无配置入口；已发布产物不原地覆盖。
+- 歌词渲染、缓存、曲库、播放识别业务代码零改动。
+
+### 自测
+
+- `scripts/verify-update-160.js` 33 项全通过，新增两组：J 组断言 wscript 兜底真的写出 VBS（UTF-16LE BOM `ff fe`、`sh.Run "…", 0, False`、`-ExecutionPolicy Bypass`）；K 组断言 commit 前历史 `dfl-update.log` 被清空。
+- `scripts/verify-update-158.js` 151 通过 / 0 失败 / 1 跳过（V1 联网项）；`verify-update-161.js` 全绿；`verify-update-15.js` 115 通过。
+- 更新窗实机（Electron）`bad` 30/0、`interrupted` 19/0；`verify-role-15` 145/0（含主副音轨切换与排版全量回归）。
+- 探针回归（`测试文件夹/spawn-probe/`）：cmd 中继与 wscript 中继均两行日志齐全，现行 detached 直拉仍空退（作为反例保留）。
+- 真实端到端（T3）需先手动装一次 1.6.3（1.6.1/1.6.2 内置的是同一份坏代码，自动升级必然失败），再用下一版空版本验证完整在线升级。
+
 ## v1.6.2
 
 ### 📦 维护性更新：仅升版本号，用于验证升级链路

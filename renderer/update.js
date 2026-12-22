@@ -230,7 +230,27 @@ function enterVerified(res) {
   els.errorBox.hidden = true;
 }
 
+/**
+ * v1.6.3：安装助手类失败——程序已经准备退出、但助手脚本没跑起来。
+ * 这跟「下载不完整」是两回事，不能挂在下载文案下（用户会反复点重试，而重试根本治不了它）。
+ */
+const HELPER_FAIL_REASONS = {
+  'helper-not-started': '安装助手没有写出启动回执（脚本可能一行都没跑）',
+  'helper-exit': '安装助手进程提前退出',
+  'spawn-error': '无法启动安装助手进程',
+  'launch-failed': '启动安装程序失败',
+  'no-receipt': '安装助手没有返回启动回执',
+};
+
+function isHelperFail(reason) {
+  return !!reason && Object.prototype.hasOwnProperty.call(HELPER_FAIL_REASONS, reason);
+}
+
 function enterFailed(res) {
+  if (isHelperFail(res && res.reason)) {
+    enterInterrupted(res);
+    return;
+  }
   setBusy(false);
   hideProgress();
   els.updateBtn.hidden = false;
@@ -272,10 +292,12 @@ function enterInterrupted(res) {
   els.laterBtn.hidden = false;
   setStatus('升级未完成，旧版继续运行', 'error');
   const savedPath = res && res.installerPath ? res.installerPath : '';
+  const logPath = res && res.logPath ? res.logPath : '';
   const reason = (res && res.message) || '安装助手未能启动';
   showError(
     reason +
       (savedPath ? '\n安装包已保留：' + savedPath : '') +
+      (logPath ? '\n助手日志：' + logPath + '（日志为空即说明脚本没有执行）' : '') +
       '\n点击【打开安装包】会把它放到「下载」文件夹并选中；先退出桌面悬浮歌词，再双击该文件完成安装。'
   );
 }

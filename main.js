@@ -930,11 +930,13 @@ async function commitUpdate() {
   sendUpdateStatus({ stage: 'preparing', message: '正在关闭程序并准备安装…' });
 
   // v1.6.0：失败一律走这里——不退出、改报「升级未完成」，并把已校验的安装包路径交给界面
+  // v1.6.3：失败结果带上助手日志路径，界面可直接定位取证（日志为空即说明脚本一行未跑）
   const failCommit = (reason, message) => {
-    const result = { ok: false, reason, message, canRetry: true, installerPath };
+    const logPath = (helper && helper.logPath) || path.join(updater ? updater.tempRoot : app.getPath('temp'), 'dfl-update.log');
+    const result = { ok: false, reason, message, canRetry: true, installerPath, logPath };
     updateTask = Object.assign({}, updateTask, { state: 'interrupted', result });
-    sendUpdateStatus({ stage: 'interrupted', reason, message, installerPath });
-    return { ok: false, reason, message, installerPath };
+    sendUpdateStatus({ stage: 'interrupted', reason, message, installerPath, logPath });
+    return { ok: false, reason, message, installerPath, logPath };
   };
 
   // 给界面一帧时间显示「准备中」

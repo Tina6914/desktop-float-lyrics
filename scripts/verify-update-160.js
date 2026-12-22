@@ -108,21 +108,27 @@ const installOpts = (up) => ({
   t('A 助手脚本仍带 UTF-8 BOM（中文路径不乱码）', bytesA.slice(0, 3).toString('hex') === 'efbbbf', bytesA.slice(0, 3).toString('hex'));
   t('A 脚本首行之后紧跟 helper start 回执', fs.readFileSync(resA.helperPath, 'utf8').indexOf('helper start pid=$PID mode=installer expected=$expected') >= 0);
 
-  /* ===== B error 事件 ===== */
+  /* ===== B error 事件（cmd 中继失败 → wscript 兜底也失败） ===== */
   const childB = makeFakeChild();
-  const upB = makeUpdater(() => childB, 'B');
+  const upB = makeUpdater((cmd) => {
+    if (String(cmd).toLowerCase().indexOf('wscript') >= 0) throw new Error('wscript 被组策略禁用');
+    return childB;
+  }, 'B');
   const resB = upB.commitInstaller(installOpts(upB));
   setTimeout(() => childB.emit('error', new Error('EACCES: access denied')), 20);
   const startB = await resB.started;
-  t('B child error 事件 → spawn-error', startB.ok === false && startB.reason === 'spawn-error', startB.message);
+  t('B cmd 中继 error 且 wscript 兜底也抛错 → spawn-error', startB.ok === false && startB.reason === 'spawn-error', startB.message);
 
-  /* ===== C 提前退出（非零码） ===== */
+  /* ===== C 中继进程提前退出不再作失败判据（v1.6.3） ===== */
   const childC = makeFakeChild();
   const upC = makeUpdater(() => childC, 'C');
   const resC = upC.commitInstaller(installOpts(upC));
   setTimeout(() => childC.emit('exit', 1, null), 20);
+  setTimeout(() => {
+    fs.writeFileSync(resC.logPath, '2026-12-22 16:40:00 helper start pid=4242 mode=installer expected=1.6.0\r\n', 'utf8');
+  }, 220);
   const startC = await resC.started;
-  t('C 助手提前退出（code=1）→ helper-exit', startC.ok === false && startC.reason === 'helper-exit', startC.message);
+  t('C 中继 code=1 提前退出不再误判（助手跑起来即成功）', startC.ok === true && startC.reason === 'started', startC.reason + ' / ' + startC.message);
 
   /* ===== D 正常启动（日志出现回执） ===== */
   const upD = makeUpdater(() => makeFakeChild(), 'D');
@@ -144,7 +150,7 @@ const installOpts = (up) => ({
   const startE = await resE.started;
   const dtE = Date.now() - t1;
   t('E 始终无回执 → helper-not-started', startE.ok === false && startE.reason === 'helper-not-started', startE.message);
-  t('E 超时窗口与常量一致（约 3 秒）', dtE >= HELPER_START_TIMEOUT_MS - 200 && dtE <= HELPER_START_TIMEOUT_MS + 1500, dtE + 'ms');
+  t('E 超时窗口与常量一致', dtE >= HELPER_START_TIMEOUT_MS - 200 && dtE <= HELPER_START_TIMEOUT_MS + 1500, dtE + 'ms');
   t('E 失败信息提示可能被安全软件拦截', String(startE.message).indexOf('安全软件') >= 0, startE.message);
 
   /* ===== F 安装版脚本内容 ===== */
@@ -195,9 +201,44 @@ const installOpts = (up) => ({
   );
   t('H 清理后不再可读', upH.clearUpdateIntent().ok === true && upH.readUpdateIntent().ok === false);
 
+  /* ===== J v1.6.3：cmd 中继抛错 → wscript 兜底（写 VBS，UTF-16LE BOM，含 sh.Run） ===== */
+  const childJ = makeFakeChild();
+  const upJ = makeUpdater((cmd) => {
+    if (String(cmd).toLowerCase().indexOf('wscript') >= 0) return childJ;
+    const err = new Error('spawn cmd.exe EACCES');
+    err.code = 'EACCES';
+    throw err;
+  }, 'J');
+  const resJ = upJ.commitInstaller(installOpts(upJ));
+  setTimeout(() => {
+    fs.writeFileSync(resJ.logPath, '2026-12-22 16:40:00 helper start pid=5150 mode=installer expected=1.6.0\r\n', 'utf8');
+  }, 220);
+  const startJ = await resJ.started;
+  t('J cmd 抛错后 wscript 兜底能把助手拉起来', startJ.ok === true && startJ.reason === 'started', startJ.reason + ' / ' + startJ.message);
+  const vbsFiles = fs.readdirSync(upJ.tempRoot).filter((n) => /^dfl-launch-.*\.vbs$/.test(n));
+  t('J 兜底确实落地了 VBS 文件', vbsFiles.length === 1, vbsFiles.join(','));
+  const vbsBuf = vbsFiles.length ? fs.readFileSync(path.join(upJ.tempRoot, vbsFiles[0])) : Buffer.alloc(0);
+  t('J VBS 带 UTF-16LE BOM（含中文路径不乱码）', vbsBuf.slice(0, 2).toString('hex') === 'fffe', vbsBuf.slice(0, 2).toString('hex'));
+  const vbsText = vbsBuf.slice(2).toString('utf16le');
+  t(
+    'J VBS 用 sh.Run 隐藏窗口且不等待',
+    vbsText.indexOf('WScript.Shell') >= 0 && /sh\.Run ".*", 0, False/.test(vbsText) && vbsText.indexOf('-ExecutionPolicy Bypass') >= 0,
+    vbsText.replace(/\r?\n/g, ' | ')
+  );
+
+  /* ===== K v1.6.3：写脚本前清空历史日志（防残留 helper start 让握手误通过） ===== */
+  const upK = makeUpdater(() => makeFakeChild(), 'K');
+  fs.mkdirSync(upK.tempRoot, { recursive: true });
+  const staleLog = path.join(upK.tempRoot, 'dfl-update.log');
+  fs.writeFileSync(staleLog, '2026-12-20 10:00:00 helper start pid=111 mode=installer expected=1.6.0\r\n', 'utf8');
+  const resK = upK.commitInstaller(installOpts(upK));
+  const afterK = fs.existsSync(resK.logPath) ? fs.readFileSync(resK.logPath, 'utf8') : '';
+  t('K 历史日志在本次拉起前被清空（不会误判已启动）', afterK.indexOf('helper start') < 0, afterK.slice(0, 120));
+  if (typeof resK.started.abort === 'function') resK.started.abort('test-abort', '用例不等待 5 秒超时');
+
   /* ===== I 常量与导出 ===== */
   t('I 启动窗口/轮询/意图常量导出且取值正确',
-    HELPER_START_TIMEOUT_MS === 3000 && HELPER_START_POLL_MS === 150 && UPDATE_INTENT_TTL_MS === 600000 && HELPER_START_MARKER === 'helper start');
+    HELPER_START_TIMEOUT_MS === 5000 && HELPER_START_POLL_MS === 150 && UPDATE_INTENT_TTL_MS === 600000 && HELPER_START_MARKER === 'helper start');
 
   flush();
   try {

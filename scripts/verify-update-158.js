@@ -621,9 +621,10 @@ function leftovers(dir) {
   // 口径改为白名单：上一版（1.5.8）的 updater/settings/main/preload 已提交，工作区不再包含它们；
   // 再要求「四个文件都出现在改动清单」会把正常的补丁版判成失败。改为「改动只能落在允许范围内」。
   const ALLOW_PREFIX = ['renderer/update.', 'renderer/settings.', 'js/updater.js', 'js/settings.js', 'main.js', 'preload.js',
-    'package.json', 'CHANGELOG.md', 'version.json', 'scripts/', '.gitignore', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md', '更新分发'];
+    'package.json', 'CHANGELOG.md', 'version.json', 'scripts/', '.gitignore', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md', '更新分发', '更新助手拉起'];
   // v1.6.2：每版都会新增按版本命名的中文工作文档（如 `v1.6.2-空版本-工作文档.md`）。
   // 工作文档是过程物料、非产品改动，按后缀放行，避免逐版往白名单里钉文件名。
+  // v1.6.3：改动清单 / 诊断文档同样属过程物料，按 `-工作文档.md` / `更新助手拉起…` 前缀放行。
   const inScope = (f) => ALLOW_PREFIX.some((p) => f.indexOf(p) === 0) || /-工作文档\.md$/.test(f);
   t('V10 改动全部落在更新链路 UI / 样式 / 版本与测试脚本范围内', touched.every(inScope), touched.filter((f) => !inScope(f)).join(' | ') || '无越界文件');
 
@@ -635,9 +636,9 @@ function leftovers(dir) {
     (upSrc.match(/\$\{HELPER_START_MARKER\} pid=\$PID mode=installer/g) || []).length === 1
       && (upSrc.match(/\$\{HELPER_START_MARKER\} pid=\$PID mode=portable/g) || []).length === 1);
   t('V14 spawnHelper 监听 error 与 exit（不再只靠 spawn 是否抛错）',
-    upSrc.indexOf("child.on('error'") >= 0 && upSrc.indexOf("child.on('exit'") >= 0);
+    /(?:child|c)\.on\('error'/.test(upSrc) && /(?:child|c)\.on\('exit'/.test(upSrc));
   t('V14 有启动轮询等待（超时与间隔两个常量）',
-    upSrc.indexOf('HELPER_START_TIMEOUT_MS = 3000') >= 0 && upSrc.indexOf('HELPER_START_POLL_MS') >= 0 && upSrc.indexOf('_waitHelperStarted') >= 0);
+    upSrc.indexOf('HELPER_START_TIMEOUT_MS = 5000') >= 0 && upSrc.indexOf('HELPER_START_POLL_MS') >= 0 && upSrc.indexOf('_waitHelperStarted') >= 0);
   t('V14 两类失败码可区分（脚本未跑起来 / 进程报错）',
     upSrc.indexOf("'helper-not-started'") >= 0 && upSrc.indexOf("'spawn-error'") >= 0);
   t('V14 commitUpdate 等到启动回执后才退出程序',

@@ -123,7 +123,9 @@ const KEEP_FAILED_PACKAGES = 1;
  * 判据是助手自己写进日志的首行 `helper start`，不是 spawn 是否返回了子进程句柄——
  * 1.5.9 现场即为「spawn 成功但脚本一行未执行」：下载与三重校验全对、日志零行、程序照退。
  */
-const HELPER_START_TIMEOUT_MS = 3000;
+// v1.6.3：拉起改走 cmd/wscript 中继后，中继本身秒退不再算失败，判据只剩日志回执，
+// 因此窗口放宽到 5 秒，给中继 + powershell 冷启动 + 安全软件扫描留足余量。
+const HELPER_START_TIMEOUT_MS = 5000;
 const HELPER_START_POLL_MS = 150;
 const HELPER_START_MARKER = 'helper start';
 /** 升级意图文件（落 tempRoot，不往 userData 新增文件）与提示有效期 */
@@ -1348,7 +1350,7 @@ commitInstaller(opts) {
       '  return [string]$v',
       '}',
       // v1.6.0：助手自证已启动。主进程据此判断「脚本真的在跑」，写不出这行即视为拉起失败
-      `Add-Content -LiteralPath $log -Value "$([datetime]::Now) ${HELPER_START_MARKER} pid=$PID mode=installer expected=$expected" -Encoding UTF8`,
+      `Add-Content -LiteralPath $log -Value "$([datetime]::Now) ${HELPER_START_MARKER} pid=$PID mode=installer expected=$expected ps=$($PSVersionTable.PSVersion) host=$($host.Name)" -Encoding UTF8`,
       // v1.5.8 纠偏（r85）：旧实例没关干净 → NSIS 覆盖安装被文件占用中止（用户实测「无法更新」）
       ...buildUnlockBlock('$target', '$log'),
       `Add-Content -LiteralPath $log -Value "$([datetime]::Now) installer begin exitWaiting" -Encoding UTF8`,
@@ -1365,6 +1367,13 @@ commitInstaller(opts) {
     ].join('\r\n');
     // v1.5.7：补 UTF-8 BOM。Windows PowerShell 5.1 对无 BOM 的 .ps1 按系统 ANSI（GBK）解码，
     // 安装目录或 exe 文件名含中文时路径会被解码成乱码，导致 NSIS 静默安装不落地（实测缺陷）。
+    // v1.6.3：先清空历史日志。日志是跨版本累积的，里头残留的 `helper start` 会让本次握手
+    // 在脚本一行未跑的情况下误判成功（表现为「程序退了、版本没变、还没有任何报错」）。
+    try {
+      fs.unlinkSync(logPath);
+    } catch (_) {
+      /* 不存在属正常 */
+    }
     fs.writeFileSync(helperPath, '\uFEFF' + script, 'utf8');
     const helper = this.spawnHelper(helperPath, logPath);
     return { ok: true, helperPath, logPath, expectedVersion: expected, child: helper.child, started: helper.started };
@@ -1394,7 +1403,7 @@ commitPortable(opts) {
       '  return [string]$v',
       '}',
       // v1.6.0：与安装版同一套启动自证
-      `Add-Content -LiteralPath $log -Value "$([datetime]::Now) ${HELPER_START_MARKER} pid=$PID mode=portable expected=$expected" -Encoding UTF8`,
+      `Add-Content -LiteralPath $log -Value "$([datetime]::Now) ${HELPER_START_MARKER} pid=$PID mode=portable expected=$expected ps=$($PSVersionTable.PSVersion) host=$($host.Name)" -Encoding UTF8`,
       // v1.5.8 纠偏（r85）：便携版同样先结束旧实例并等待 exe 解锁，替换失败时重启旧版不清临时件
       ...buildUnlockBlock('$original', '$log'),
       `try { Copy-Item -LiteralPath $staged -Destination $original -Force -ErrorAction Stop; Add-Content -LiteralPath $log -Value "$([datetime]::Now) portable copy ok" -Encoding UTF8 } catch { Add-Content -LiteralPath $log -Value "$([datetime]::Now) portable copy fail: $($_.Exception.Message)" -Encoding UTF8; Start-Process -FilePath $original; exit 2 }`,
@@ -1410,6 +1419,13 @@ commitPortable(opts) {
     ].join('\r\n');
     // v1.5.7：补 UTF-8 BOM。Windows PowerShell 5.1 对无 BOM 的 .ps1 按系统 ANSI（GBK）解码，
     // 安装目录或 exe 文件名含中文时路径会被解码成乱码，导致 NSIS 静默安装不落地（实测缺陷）。
+    // v1.6.3：先清空历史日志。日志是跨版本累积的，里头残留的 `helper start` 会让本次握手
+    // 在脚本一行未跑的情况下误判成功（表现为「程序退了、版本没变、还没有任何报错」）。
+    try {
+      fs.unlinkSync(logPath);
+    } catch (_) {
+      /* 不存在属正常 */
+    }
     fs.writeFileSync(helperPath, '\uFEFF' + script, 'utf8');
     const helper = this.spawnHelper(helperPath, logPath);
     return { ok: true, helperPath, logPath, expectedVersion: expected, child: helper.child, started: helper.started };
@@ -1427,34 +1443,102 @@ commitPortable(opts) {
   spawnHelper(helperPath, logPath) {
     const spawn = this._spawn || require('node:child_process').spawn;
     const started = this._waitHelperStarted(logPath);
+    const self = this;
     let child = null;
-    try {
-      child = spawn(
-        'powershell.exe',
-        ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', helperPath],
-        { detached: true, stdio: 'ignore', windowsHide: true }
-      );
-    } catch (err) {
-      // ENOENT / EACCES / EPERM：安全软件拦截或 powershell 不可用，同步就能判失败
-      if (typeof started.abort === 'function') {
-        started.abort('spawn-error', '无法启动安装助手进程：' + (err && err.message ? err.message : String(err)));
+    let triedWscript = false;
+    const psArgs = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', helperPath];
+
+    /**
+     * v1.6.3：wscript 兜底中继。写一个 VBS（`sh.Run …, 0, False`：隐藏窗口、不等它结束），
+     * 由 GUI 子系统程序 wscript.exe 去拉 powershell，因此不受「无控制台」影响，且绝对不闪窗。
+     * 成功返回子进程，失败（准备或拉起抛错）返回 null。
+     */
+    const launchWscriptRelay = () => {
+      let vbsPath = '';
+      try {
+        vbsPath = path.join(this.tempRoot, 'dfl-launch-' + Date.now() + '.vbs');
+        const quoted = psArgs.map((a, i) => (i === psArgs.length - 1 ? '"' + a + '"' : a));
+        // VBS 字符串内的双引号需写成两个双引号
+        const argLine = ('powershell.exe ' + quoted.join(' ')).replace(/"/g, '""');
+        const vbs = ['Set sh = CreateObject("WScript.Shell")', 'sh.Run "' + argLine + '", 0, False'].join('\r\n');
+        // UTF-16LE + BOM：wscript 读无 BOM 文本按系统 ANSI 解码，含中文的路径会乱码
+        fs.writeFileSync(
+          vbsPath,
+          Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(vbs + '\r\n', 'utf16le')])
+        );
+      } catch (err) {
+        this._note('[updater] wscript 中继准备失败：' + (err && err.message ? err.message : String(err)));
+        return null;
       }
-      return { child: null, started };
-    }
-    if (child && typeof child.on === 'function') {
-      child.on('error', (err) => {
+      try {
+        const c = spawn('wscript.exe', [vbsPath], { detached: true, stdio: 'ignore', windowsHide: true });
+        triedWscript = true;
+        this._note('[updater] 已改用 wscript 中继拉起助手：' + vbsPath);
+        return c;
+      } catch (err) {
+        this._note('[updater] wscript 中继拉起抛错：' + (err && err.message ? err.message : String(err)));
+        return null;
+      }
+    };
+
+    const watch = (c, tag) => {
+      if (!c || typeof c.on !== 'function') return c;
+      c.on('error', (err) => {
+        const msg = err && err.message ? err.message : String(err);
+        // v1.6.3：cmd 中继起不来（被组策略禁用 / ENOENT）→ 先换 wscript 中继再判失败
+        if (tag === 'cmd' && !triedWscript) {
+          self._note('[updater] cmd 中继拉起失败（' + msg + '），改用 wscript 兜底');
+          const relay = launchWscriptRelay();
+          if (relay) {
+            child = watch(relay, 'wscript');
+            return;
+          }
+        }
         if (typeof started.abort === 'function') {
-          started.abort('spawn-error', '安装助手进程报错：' + (err && err.message ? err.message : String(err)));
+          started.abort('spawn-error', '无法启动安装助手进程（' + tag + '）：' + msg);
         }
       });
-      child.on('exit', (code, signal) => {
-        if (typeof started.abort === 'function') {
-          started.abort('helper-exit', '安装助手进程提前退出（code=' + code + '，signal=' + signal + '）');
-        }
+      // v1.6.3：exit 只留痕，**不再作失败判据**。中继进程 60–80 ms 就会正常退出，
+      // 沿用会把新拉法立刻误报成「安装助手进程提前退出（code=0）」。助手是否真在跑只看日志回执。
+      c.on('exit', (code, signal) => {
+        self._note('[updater] 拉起中继退出 via=' + tag + ' code=' + code + ' signal=' + signal + '（中继退出属正常，助手状态以日志回执为准）');
       });
+      if (typeof c.unref === 'function') c.unref();
+      return c;
+    };
+
+    // v1.6.3：主路径——cmd 中继。detached 直拉 powershell 时它是「控制台子系统程序」，
+    // 无控制台即约 160 ms 内 code=0 空退、脚本一行不执行（1.6.1/1.6.2 实机失败的真正原因）。
+    const launchCmdRelay = () =>
+      spawn('cmd.exe', ['/c', 'start', '', '/b', 'powershell.exe'].concat(psArgs), {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+
+    try {
+      child = watch(launchCmdRelay(), 'cmd');
+    } catch (err) {
+      this._note('[updater] cmd 中继拉起抛错，改用 wscript 兜底：' + (err && err.message ? err.message : String(err)));
+      const relay = launchWscriptRelay();
+      if (!relay) {
+        if (typeof started.abort === 'function') {
+          started.abort('spawn-error', '无法启动安装助手进程：cmd 与 wscript 中继均不可用');
+        }
+        return { child: null, started };
+      }
+      child = watch(relay, 'wscript');
     }
-    if (child && typeof child.unref === 'function') child.unref();
     return { child, started };
+  }
+
+  /** 内部诊断留痕：统一走注入的 logger，缺省静默（不污染测试输出） */
+  _note(msg) {
+    try {
+      if (this.logger && typeof this.logger.log === 'function') this.logger.log(msg);
+    } catch (_) {
+      /* ignore */
+    }
   }
 
   /**
