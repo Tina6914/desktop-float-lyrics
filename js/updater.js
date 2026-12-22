@@ -1446,12 +1446,14 @@ commitPortable(opts) {
     const self = this;
     let child = null;
     let triedWscript = false;
+    let triedCmd = false;
     const psArgs = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', helperPath];
 
     /**
-     * v1.6.3：wscript 兜底中继。写一个 VBS（`sh.Run …, 0, False`：隐藏窗口、不等它结束），
-     * 由 GUI 子系统程序 wscript.exe 去拉 powershell，因此不受「无控制台」影响，且绝对不闪窗。
-     * 成功返回子进程，失败（准备或拉起抛错）返回 null。
+     * v1.6.5 主路径：wscript 中继。写一个 VBS（`sh.Run …, 0, False`：隐藏窗口、不等它结束），
+     * 由 GUI 子系统程序 wscript.exe 去拉 powershell——它不依赖控制台，也不会在脚本运行的
+     * 任何时刻露出控制台窗口（1.6.4 实机「重启弹出终端时闪一下」即 cmd 中继遗留的控制台）。
+     * 成功返回子进程，失败（准备或拉起抛错）返回 null，由 cmd 中继兜底。
      */
     const launchWscriptRelay = () => {
       let vbsPath = '';
@@ -1485,12 +1487,17 @@ commitPortable(opts) {
       if (!c || typeof c.on !== 'function') return c;
       c.on('error', (err) => {
         const msg = err && err.message ? err.message : String(err);
-        // v1.6.3：cmd 中继起不来（被组策略禁用 / ENOENT）→ 先换 wscript 中继再判失败
-        if (tag === 'cmd' && !triedWscript) {
-          self._note('[updater] cmd 中继拉起失败（' + msg + '），改用 wscript 兜底');
-          const relay = launchWscriptRelay();
+        // v1.6.5：wscript 主路径起不来（组策略禁用 / ENOENT）→ 先退 cmd 中继再判失败
+        if (tag === 'wscript' && !triedCmd) {
+          self._note('[updater] wscript 中继拉起失败（' + msg + '），改用 cmd 中继兜底');
+          let relay = null;
+          try {
+            relay = launchCmdRelay();
+          } catch (err2) {
+            self._note('[updater] cmd 中继兜底抛错：' + (err2 && err2.message ? err2.message : String(err2)));
+          }
           if (relay) {
-            child = watch(relay, 'wscript');
+            child = watch(relay, 'cmd');
             return;
           }
         }
@@ -1507,27 +1514,36 @@ commitPortable(opts) {
       return c;
     };
 
-    // v1.6.3：主路径——cmd 中继。detached 直拉 powershell 时它是「控制台子系统程序」，
-    // 无控制台即约 160 ms 内 code=0 空退、脚本一行不执行（1.6.1/1.6.2 实机失败的真正原因）。
-    const launchCmdRelay = () =>
-      spawn('cmd.exe', ['/c', 'start', '', '/b', 'powershell.exe'].concat(psArgs), {
+    /**
+     * v1.6.5 兜底：cmd 中继。detached 直拉 powershell 时它是「控制台子系统程序」，
+     * 无控制台即约 160 ms 内 code=0 空退、脚本一行不执行（1.6.1/1.6.2 实机失败的真正原因），
+     * 所以保留 `start /b` 中继作为 wscript 不可用时的退路——但它会在会话里留下控制台，
+     * 应用退出、桌面暴露时可能闪一下，因此不再首选。
+     */
+    const launchCmdRelay = () => {
+      const c = spawn('cmd.exe', ['/c', 'start', '', '/b', 'powershell.exe'].concat(psArgs), {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
       });
+      triedCmd = true;
+      return c;
+    };
 
+    const primary = launchWscriptRelay();
+    if (primary) {
+      child = watch(primary, 'wscript');
+      return { child, started };
+    }
+    this._note('[updater] wscript 主路径不可用，改用 cmd 中继');
     try {
       child = watch(launchCmdRelay(), 'cmd');
     } catch (err) {
-      this._note('[updater] cmd 中继拉起抛错，改用 wscript 兜底：' + (err && err.message ? err.message : String(err)));
-      const relay = launchWscriptRelay();
-      if (!relay) {
-        if (typeof started.abort === 'function') {
-          started.abort('spawn-error', '无法启动安装助手进程：cmd 与 wscript 中继均不可用');
-        }
-        return { child: null, started };
+      this._note('[updater] cmd 中继兜底也抛错：' + (err && err.message ? err.message : String(err)));
+      if (typeof started.abort === 'function') {
+        started.abort('spawn-error', '无法启动安装助手进程：wscript 与 cmd 中继均不可用');
       }
-      child = watch(relay, 'wscript');
+      return { child: null, started };
     }
     return { child, started };
   }

@@ -108,7 +108,7 @@ const installOpts = (up) => ({
   t('A 助手脚本仍带 UTF-8 BOM（中文路径不乱码）', bytesA.slice(0, 3).toString('hex') === 'efbbbf', bytesA.slice(0, 3).toString('hex'));
   t('A 脚本首行之后紧跟 helper start 回执', fs.readFileSync(resA.helperPath, 'utf8').indexOf('helper start pid=$PID mode=installer expected=$expected') >= 0);
 
-  /* ===== B error 事件（cmd 中继失败 → wscript 兜底也失败） ===== */
+  /* ===== B error 事件（wscript 不可用 → cmd 兜底也报错） ===== */
   const childB = makeFakeChild();
   const upB = makeUpdater((cmd) => {
     if (String(cmd).toLowerCase().indexOf('wscript') >= 0) throw new Error('wscript 被组策略禁用');
@@ -117,7 +117,7 @@ const installOpts = (up) => ({
   const resB = upB.commitInstaller(installOpts(upB));
   setTimeout(() => childB.emit('error', new Error('EACCES: access denied')), 20);
   const startB = await resB.started;
-  t('B cmd 中继 error 且 wscript 兜底也抛错 → spawn-error', startB.ok === false && startB.reason === 'spawn-error', startB.message);
+  t('B cmd 兜底 error 且 wscript 已不可用 → spawn-error', startB.ok === false && startB.reason === 'spawn-error', startB.message);
 
   /* ===== C 中继进程提前退出不再作失败判据（v1.6.3） ===== */
   const childC = makeFakeChild();
@@ -201,22 +201,26 @@ const installOpts = (up) => ({
   );
   t('H 清理后不再可读', upH.clearUpdateIntent().ok === true && upH.readUpdateIntent().ok === false);
 
-  /* ===== J v1.6.3：cmd 中继抛错 → wscript 兜底（写 VBS，UTF-16LE BOM，含 sh.Run） ===== */
+  /* ===== J v1.6.5：主路径改为 wscript（先落 VBS、UTF-16LE BOM、sh.Run 隐藏窗口） ===== */
   const childJ = makeFakeChild();
+  let jUsedCmd = false;
   const upJ = makeUpdater((cmd) => {
     if (String(cmd).toLowerCase().indexOf('wscript') >= 0) return childJ;
-    const err = new Error('spawn cmd.exe EACCES');
-    err.code = 'EACCES';
-    throw err;
+    jUsedCmd = true;
+    throw new Error('v1.6.5 不应首选 cmd 中继');
   }, 'J');
   const resJ = upJ.commitInstaller(installOpts(upJ));
   setTimeout(() => {
     fs.writeFileSync(resJ.logPath, '2026-12-22 16:40:00 helper start pid=5150 mode=installer expected=1.6.0\r\n', 'utf8');
   }, 220);
   const startJ = await resJ.started;
-  t('J cmd 抛错后 wscript 兜底能把助手拉起来', startJ.ok === true && startJ.reason === 'started', startJ.reason + ' / ' + startJ.message);
+  t(
+    'J 主路由 wscript 拉起助手（不再首选 cmd 中继）',
+    startJ.ok === true && startJ.reason === 'started' && jUsedCmd === false,
+    startJ.reason + ' / ' + startJ.message + ' / usedCmd=' + jUsedCmd
+  );
   const vbsFiles = fs.readdirSync(upJ.tempRoot).filter((n) => /^dfl-launch-.*\.vbs$/.test(n));
-  t('J 兜底确实落地了 VBS 文件', vbsFiles.length === 1, vbsFiles.join(','));
+  t('J 主路径确实落地了 VBS 文件', vbsFiles.length === 1, vbsFiles.join(','));
   const vbsBuf = vbsFiles.length ? fs.readFileSync(path.join(upJ.tempRoot, vbsFiles[0])) : Buffer.alloc(0);
   t('J VBS 带 UTF-16LE BOM（含中文路径不乱码）', vbsBuf.slice(0, 2).toString('hex') === 'fffe', vbsBuf.slice(0, 2).toString('hex'));
   const vbsText = vbsBuf.slice(2).toString('utf16le');
@@ -225,6 +229,23 @@ const installOpts = (up) => ({
     vbsText.indexOf('WScript.Shell') >= 0 && /sh\.Run ".*", 0, False/.test(vbsText) && vbsText.indexOf('-ExecutionPolicy Bypass') >= 0,
     vbsText.replace(/\r?\n/g, ' | ')
   );
+
+  /* ===== L v1.6.5：wscript 起不来（组策略禁用 / ENOENT）→ cmd 中继兜底 ===== */
+  const childL = makeFakeChild();
+  const upL = makeUpdater((cmd) => {
+    if (String(cmd).toLowerCase().indexOf('wscript') >= 0) {
+      const err = new Error('wscript 被组策略禁用');
+      err.code = 'EACCES';
+      throw err;
+    }
+    return childL;
+  }, 'L');
+  const resL = upL.commitInstaller(installOpts(upL));
+  setTimeout(() => {
+    fs.writeFileSync(resL.logPath, '2026-12-22 18:55:00 helper start pid=6160 mode=installer expected=1.6.0\r\n', 'utf8');
+  }, 220);
+  const startL = await resL.started;
+  t('L wscript 抛错后 cmd 中继兜底能把助手拉起来', startL.ok === true && startL.reason === 'started', startL.reason + ' / ' + startL.message);
 
   /* ===== K v1.6.3：写脚本前清空历史日志（防残留 helper start 让握手误通过） ===== */
   const upK = makeUpdater(() => makeFakeChild(), 'K');

@@ -286,6 +286,26 @@ async function runAll() {
   const view = await win.webContents.executeJavaScript(
     "(function(){var g=function(i){var e=document.getElementById(i);return e?{text:e.textContent,hidden:e.hidden,disabled:e.disabled,cls:e.className}:null;};var dp=function(i){var e=document.getElementById(i);return e?getComputedStyle(e).display:'NOEL';};var sh=function(i){var e=document.getElementById(i);return e?e.getClientRects().length>0:false;};var d=document.getElementById('logDetails');return {cur:g('currentVersion'),curVer:g('curVer'),latestVer:g('latestVer'),changelog:g('changelog'),summary:g('updateSummary'),logOpen:d?d.open:null,pkgInfo:g('pkgInfo'),status:g('statusText'),err:g('errorBox'),updateBtn:g('updateBtn'),laterBtn:g('laterBtn'),boxHidden:(document.getElementById('updateBox')||{}).hidden,boxDisplay:dp('updateBox'),curVerDisplay:dp('curVer'),summaryDisplay:dp('updateSummary'),logDisplay:dp('logDetails'),boxShown:sh('updateBox'),curVerShown:sh('curVer'),summaryShown:sh('updateSummary'),logShown:sh('logDetails'),errShown:sh('errorBox'),openShown:sh('openPageBtn'),instBtn:g('openInstallerBtn'),instShown:sh('openInstallerBtn')};})()"
   );
+  /* v1.6.5：下载速度与剩余时间必须真的渲染出来——两次进度事件间隔 1 s，
+     文本应出现「MB/s」与「剩余」，避免函数写好了但界面没接上。 */
+  const rate = await (async () => {
+    const hasMod = await win.webContents.executeJavaScript(
+      '(typeof window.DFLRate !== "undefined") && (typeof renderProgress === "function")'
+    );
+    if (!hasMod) return { hasMod: false };
+    await win.webContents.executeJavaScript('renderProgress({ loaded: 10*1024*1024, total: 74*1024*1024, attempt: 0 })');
+    await delay(1000);
+    const text = await win.webContents.executeJavaScript(
+      "(function(){renderProgress({ loaded: 20*1024*1024, total: 74*1024*1024, attempt: 0 });var e=document.getElementById('progressText');return e?e.textContent:'';})()"
+    );
+    return { hasMod: true, text: text };
+  })();
+  t('G v1.6.5 更新窗已加载 rate.js（DFLRate 与 renderProgress 可用）', rate.hasMod === true, JSON.stringify(rate.hasMod));
+  if (rate.hasMod) {
+    t('G v1.6.5 进度行显示下载速度（MB/s）', /MB\/s/.test(String(rate.text)), String(rate.text));
+    t('G v1.6.5 进度行显示预计剩余时间', /剩余/.test(String(rate.text)), String(rate.text));
+  }
+
   const localVer = app.getVersion();
   if (IS_RESULT_ONLY) {
     /* v1.5.9 回归点：「已是最新版本」时更新区块必须真的不可见——只看 .hidden 属性发现不了

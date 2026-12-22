@@ -76,6 +76,15 @@ function baseName(p) {
   return String(p || '').split(/[\\/]/).pop();
 }
 
+/* ---------------- 下载速度与剩余时间（v1.6.5） ---------------- */
+
+const RATE = (typeof window !== 'undefined' && window.DFLRate) || null;
+let rateSamples = [];
+
+function resetRate() {
+  rateSamples = [];
+}
+
 /* ---------------- 下载进度（v1.5.8） ---------------- */
 
 function showProgress() {
@@ -85,6 +94,7 @@ function showProgress() {
 function hideProgress() {
   els.progressWrap.hidden = true;
   if (els.progressFill) els.progressFill.style.width = '0%';
+  resetRate();
 }
 
 function renderProgress(s) {
@@ -93,11 +103,26 @@ function renderProgress(s) {
   const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
   showProgress();
   els.progressFill.style.width = percent + '%';
+
+  // v1.6.5：实时速度与预计剩余时间。滑动窗口 3 s，跨度不足 800 ms 或进度停滞时不显示，
+  // 续传/重试回退由 pushSample 重建窗口，避免出现负速度或虚高速度。
+  let rateNote = '';
+  if (RATE) {
+    const now = Date.now();
+    rateSamples = RATE.pushSample(rateSamples, now, loaded).samples;
+    const rate = RATE.computeRate(rateSamples, now, total, loaded);
+    if (rate) {
+      const speed = RATE.formatSpeed(rate.bps);
+      const eta = RATE.formatEta(rate.etaSec);
+      rateNote = (speed ? ' · ' + speed : '') + (eta ? ' · ' + eta : '');
+    }
+  }
+
   const attempt = Number(s.attempt) || 0;
   const retryNote = attempt > 0 ? `（第 ${attempt} 次重试）` : '';
   els.progressText.textContent = total
-    ? `${percent}% · ${formatSize(loaded)} / ${formatSize(total)}${retryNote}`
-    : `已下载 ${formatSize(loaded)}${retryNote}`;
+    ? `${percent}% · ${formatSize(loaded)} / ${formatSize(total)}${rateNote}${retryNote}`
+    : `已下载 ${formatSize(loaded)}${rateNote}${retryNote}`;
 }
 
 /* ---------------- 生效更新源展示（v1.5.8） ---------------- */
