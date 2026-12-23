@@ -197,6 +197,9 @@ function renderResult(res) {
     const name = baseName(res.portablePath) || baseName(res.setupPath);
     const size = res.portableSize != null ? formatSize(res.portableSize) : '';
     els.pkgInfo.textContent = `新版便携版文件：${name}${size ? '（' + size + '）' : ''}，校验通过并确认关闭后才替换当前 portable exe`;
+  } else if (res.packSize && res.fullOnly !== true) {
+    // v1.6.6：增量可用时先说清楚「不用再下完整安装包」，这是本次改动的核心收益
+    els.pkgInfo.textContent = `增量更新：只下载变化部分（约 ${formatSize(res.packSize)}），不再下载完整安装包`;
   } else {
     els.pkgInfo.textContent = `安装包：${baseName(res.setupPath)}（${formatSize(res.fileSize)}）`;
   }
@@ -250,6 +253,23 @@ function enterVerified(res) {
   els.openPageBtn.hidden = true;
   els.laterBtn.hidden = false;
   const size = res && res.size ? formatSize(res.size) : '';
+  const delta = res && res.updateMode === 'delta' ? (res.delta || {}) : null;
+  if (delta) {
+    // v1.6.6：把「这次到底改了什么」讲清楚——用户才敢点升级
+    const st = delta.stats || {};
+    const parts = [];
+    if (Number(st.writeFiles) > 0) parts.push('替换 ' + Number(st.writeFiles) + ' 个文件');
+    if (Number(st.deleteFiles) > 0) parts.push('删除 ' + Number(st.deleteFiles) + ' 个旧文件');
+    const what = parts.length ? parts.join('、') : '少量文件';
+    setStatus('增量更新已就绪（' + what + '）', 'has-update');
+    showError(
+      '本次只下载了变化部分' + (size ? '（' + size + '）' : '') + '：' + what + '。\n' +
+        '确认关闭桌面悬浮歌词后开始替换；歌词缓存、曲库配置与设置都不在替换范围内。\n' +
+        '替换失败会自动恢复旧版，并改用完整安装包下载。'
+    );
+    els.errorBox.hidden = true;
+    return;
+  }
   setStatus('校验通过，等待确认关闭程序升级', 'has-update');
   showError('安装包已下载并完成大小与 SHA-256 校验' + (size ? '（' + size + '）' : '') + '。确认关闭桌面悬浮歌词后即可安装；歌词缓存与曲库配置不会丢失。');
   els.errorBox.hidden = true;
@@ -521,6 +541,11 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       if (status.stage === 'verified') {
         setStatus('正在校验文件大小与 SHA-256…', 'has-update');
+        return;
+      }
+      // v1.6.6：增量不可用时静默切换全量——用户只需知道「正在下完整安装包」，不当作失败
+      if (status.stage === 'fallback-full') {
+        setStatus('增量更新不可用，正在下载完整安装包…', 'has-update');
         return;
       }
       if (status.stage === 'await-user') {

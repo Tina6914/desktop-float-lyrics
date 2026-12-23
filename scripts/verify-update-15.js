@@ -466,9 +466,17 @@ function leftovers(dir) {
   t('E 确认后才退出程序', mainSrc.indexOf('dialog.showMessageBox(') >= 0 && mainSrc.indexOf('choice !== 0') < mainSrc.indexOf('return commitUpdate();'));
   t('E 退出 App 会终止进行中的下载', mainSrc.indexOf('abortActiveDownload();') >= 0 && /function quitApp\(\)[\s\S]{0,200}abortActiveDownload\(\);/.test(mainSrc));
   // v1.5.8：落盘路径构造移到了 downloadPackage，取证范围覆盖 downloadPackage + stageRemote 两段
-  const remoteSection = upSrc.slice(upSrc.indexOf('downloadPackage(url, kind'), upSrc.indexOf('safeRemove(p)'));
+  // v1.6.6：切片终点收紧到 stageDelta 定义之前——增量分支本来就要「读」安装目录做扫描比对，
+  // 把它算进「远程下载片段」会造成假红；写安装目录的约束由下面新增的专门断言把关。
+  const remoteSection = upSrc.slice(upSrc.indexOf('downloadPackage(url, kind'), upSrc.indexOf('stageDelta(manifest'));
   t('E 远程下载目标只在系统临时目录内', remoteSection.indexOf('path.join(this.tempRoot') >= 0 && remoteSection.indexOf('execPath') < 0, remoteSection.slice(0, 60));
   t('E 远程流程不涉及安装目录与程序文件（只写临时件）', remoteSection.indexOf('installDir') < 0 && remoteSection.indexOf('exeName') < 0 && upSrc.indexOf('fs.copyFileSync') >= 0);
+  // v1.6.6：增量分支允许读安装目录（扫描求差），但所有写盘必须落在临时目录 / 计划文件；
+  // 真正写安装目录只能发生在程序退出后由助手执行的 commitDelta 里。
+  const deltaSection = upSrc.slice(upSrc.indexOf('stageDelta(manifest'), upSrc.indexOf('safeRemove(p)'));
+  t('E 增量分支只扫描安装目录、不写安装目录', deltaSection.indexOf('installDir') >= 0
+    && deltaSection.indexOf('fs.copyFileSync') < 0
+    && !/fs\.writeFileSync\([^)]*installDir/.test(deltaSection), 'deltaSection=' + deltaSection.length + 'B');
   // v1.5.8：校验类失败保留临时件（只留最近 1 件），取消与未建文件的场景才清理
   t('E 失败保留件回传 keptPath', upSrc.indexOf('err.keptPath = destPath') >= 0 && upSrc.indexOf('keptPath: r.destPath') >= 0);
   // v1.6.1：重试不再无条件删残件——可续传时保留同一路径并用 Range 续传，仅在无法续传（起点归 0）时删除

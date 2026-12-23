@@ -34,6 +34,10 @@ function parseArgs(argv) {
     else if (key === '--summary') out.summary = argv[++i];
     else if (key === '--summary-file') out.summaryFile = argv[++i];
     else if (key === '--asset-prefix') out.assetPrefix = argv[++i];
+    // v1.6.6：增量更新清单（由 make-pack.js 产出），可选；缺省时自动探测同目录 pack-<version>.json
+    else if (key === '--pack-file') out.packFile = argv[++i];
+    else if (key === '--pack-download-url') out.packDownloadUrl = argv[++i];
+    else if (key === '--delta-from') out.deltaFrom = argv[++i];
   }
   return out;
 }
@@ -160,6 +164,30 @@ function main() {
     manifest.portableSha256 = sha256File(portablePath);
     if (args.portableDownloadUrl) {
       manifest.portableDownloadUrl = args.portableDownloadUrl;
+    }
+  }
+
+// v1.6.6：并入增量更新字段。这些对旧客户端是未知键（REQUIRED_FIELDS 只校验五项，多余键被忽略），
+  // 新客户端据此判断能否走增量；没有 pack 文件时字段整体缺失，行为与 v1.6.5 完全一致。
+  const packPath = args.packFile ? path.resolve(args.packFile) : path.join(dir, `pack-${version}.json`);
+  if (fs.existsSync(packPath)) {
+    try {
+      const pack = JSON.parse(fs.readFileSync(packPath, 'utf8').replace(/^\uFEFF/, ''));
+      if (pack && pack.pack && pack.pack.name) {
+        manifest.packPath = pack.pack.name;
+        manifest.packSize = Number(pack.pack.size) || 0;
+        manifest.packSha256 = String(pack.pack.sha256 || '');
+        if (args.packDownloadUrl) manifest.packDownloadUrl = args.packDownloadUrl;
+        if (pack.runtimeBase) manifest.runtimeBase = String(pack.runtimeBase);
+        manifest.fullOnly = !!pack.fullOnly;
+        if (args.deltaFrom) manifest.deltaFrom = String(args.deltaFrom);
+        console.log(
+          `[make-version-json] 已并入增量字段：${pack.pack.name}（${manifest.packSize} B），fullOnly=${manifest.fullOnly}`
+        );
+      }
+    } catch (err) {
+      // 读不动就退回纯全量清单：宁可不增量，也不能让清单缺必填项
+      console.warn(`[make-version-json] 增量清单读取失败（改为纯全量清单）：${err.message}`);
     }
   }
 

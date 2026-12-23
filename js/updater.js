@@ -952,6 +952,11 @@ class Updater {
         setupPath: String(manifest.setupPath || ''),
         fileSize: Number(manifest.fileSize),
         sha256: String(manifest.sha256 || ''),
+        // v1.6.6：界面据此提示「本次可增量」（旧清单没有这些字段，一律按全量展示）
+        packSize: Number(manifest.packSize) || 0,
+        packPath: String(manifest.packPath || ''),
+        fullOnly: manifest.fullOnly === true,
+        runtimeBase: String(manifest.runtimeBase || ''),
         manifest,
       });
       if (mode === 'portable') {
@@ -1318,6 +1323,156 @@ class Updater {
       });
   }
 
+/**
+   * v1.6.6：增量更新——只下载「本版业务文件小包」（`files-<ver>.zip`，几百 KB），
+   * 解包校验后算出「该覆盖 / 该新增 / 该删除」的清单，交给安装助手执行。
+   *
+   * 与全量 stageRemote 的分工：本方法只**读**安装目录（扫描），不写任何文件。
+   * 任何一步不成立——清单没有 pack 字段、fullOnly、Electron 基线变化、包校验不符、
+   * 差异面超过安全阈值——一律返回 { ok:false, fallback:true }，调用方原样回退
+   * v1.6.5 的全量链路。这条兜底路径是「升级不得失败」的底线，不因增量而削弱。
+   */
+  stageDelta(manifest, manifestUrl, installDir, onProgress, options) {
+    const o = options || {};
+    const fallback = (reason, message) => ({ ok: false, fallback: true, reason, message });
+    const version = String((manifest && manifest.version) || '');
+    const packName = String((manifest && manifest.packPath) || '').trim();
+    const packSize = Number(manifest && manifest.packSize) || 0;
+    const packSha = String((manifest && manifest.packSha256) || '').trim();
+
+    if (!version || !packName || !packSize || !packSha) {
+      return Promise.resolve(fallback('pack-missing', '更新清单没有可用的增量包信息'));
+    }
+    if (manifest.fullOnly === true) {
+      return Promise.resolve(fallback('full-only', '本版改动面较大，需要下载完整安装包'));
+    }
+    const runtimeBase = String(manifest.runtimeBase || '').trim();
+    const runtimeNow = String((process.versions && process.versions.electron) || '');
+    if (runtimeBase && runtimeNow && runtimeBase !== runtimeNow) {
+      return Promise.resolve(fallback('runtime-changed', '程序内核版本变化，需要下载完整安装包'));
+    }
+    const packUrl = resolvePackageUrl(manifestUrl, String(manifest.packDownloadUrl || packName));
+    const metaUrl = resolvePackageUrl(manifestUrl, 'pack-' + version + '.json');
+    if (!packUrl || !metaUrl) return Promise.resolve(fallback('missing-url', '增量包地址无效'));
+
+    const patch = require('./patch');
+    const zip = require('./zip');
+    const stagingDir = path.join(this.tempRoot, 'dfl-pack-' + version);
+    const metaPath = path.join(this.tempRoot, 'pack-' + version + '.json');
+    this._ensureDir(this.tempRoot);
+
+    // 1) 拉字节级清单（几 KB）
+    return this.fetchText(metaUrl)
+      .then((raw) => {
+        let pack = null;
+        try {
+          pack = JSON.parse(String(raw).replace(/^\uFEFF/, ''));
+        } catch (_) {
+          return fallback('pack-manifest-parse', '增量清单不是合法 JSON');
+        }
+        if (!pack || !Array.isArray(pack.files) || !pack.files.length) {
+          return fallback('pack-manifest-invalid', '增量清单缺少文件列表');
+        }
+        if (String(pack.appVersion || '') !== version) {
+          return fallback('pack-version-mismatch', '增量清单版本与更新清单不一致');
+        }
+        try {
+          fs.writeFileSync(metaPath, JSON.stringify(pack), 'utf8');
+        } catch (_) {
+          /* 落盘失败不影响后续：内存里这份照样能用 */
+        }
+
+        // 2) 下载小包（大小由 downloadFile 卡死，SHA-256 在这里比对）
+        return this.downloadPackage(packUrl, 'pack', packName, packSize, onProgress, {
+          abortBox: o.abortBox,
+          maxRetries: o.maxRetries,
+          version,
+        }).then((r) => {
+          if (!r || !r.ok) {
+            const code = (r && r.err && r.err.code) || 'network';
+            return fallback('pack-' + code, '增量包下载失败（' + code + '），改用完整安装包');
+          }
+          const actual = String((r.res && r.res.sha256) || '');
+          if (actual.toLowerCase() !== packSha.toLowerCase()) {
+            return fallback('pack-hash-mismatch', '增量包 SHA-256 校验不符');
+          }
+
+          // 3) 解包到 staging（先清空，避免上一轮残件混进来）
+          try {
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+            fs.mkdirSync(stagingDir, { recursive: true });
+            zip.extractTo(fs.readFileSync(r.destPath), stagingDir);
+          } catch (err) {
+            return fallback('pack-extract-failed', '增量包解压失败：' + (err && err.message ? err.message : String(err)));
+          }
+
+          // 4) 校验解包内容：清单里每个文件都必须字节一致（不做「部分可用」的将就）
+          const veri = patch.verifyStaging(stagingDir, pack.files);
+          if (!veri.ok) {
+            const first = veri.problems[0] || {};
+            return fallback(
+              'pack-content-mismatch',
+              '增量包内容校验失败：' + String(first.p || '') + '（' + String(first.why || '') + '）'
+            );
+          }
+
+          // 5) 扫描安装目录并求差集
+          const scan = patch.scanInstallDir(installDir);
+          if (!scan.ok) return fallback(scan.reason || 'scan-failed', scan.message || '无法扫描安装目录');
+          const diff = patch.planDiff(pack, scan.files);
+          if (!diff.ok) {
+            return fallback(diff.reason || 'delta-too-big', '本次差异面超过安全阈值，改用完整安装包');
+          }
+          const needExePatch = !!(pack.exePatch && Array.isArray(pack.exePatch.runs) && pack.exePatch.runs.length);
+          if (!diff.toWrite.length && !diff.toDelete.length && !needExePatch) {
+            return { ok: true, mode: 'delta', noop: true, stats: diff.stats, message: '安装目录已与新版一致' };
+          }
+
+          // 6) 备份目录放 %LOCALAPPDATA%（用户可自行找到，不写 userData）
+          const backupRoot = path.join(
+            process.env.LOCALAPPDATA || this.tempRoot,
+            'desktop-float-lyrics-update'
+          );
+          const backupDir = path.join(backupRoot, 'backup-' + this.getCurrentVersion() + '-' + Date.now());
+          const exeName = String(o.exeName || (pack.exe && pack.exe.p) || '');
+          const plan = patch.buildPlan({
+            installDir,
+            stagingDir,
+            backupDir,
+            targetExe: exeName ? path.join(installDir, exeName) : '',
+            expectedVersion: version,
+            diff,
+            exePatch: pack.exePatch || null,
+            pack,
+          });
+          const planPath = path.join(this.tempRoot, 'patch-plan.json');
+          fs.writeFileSync(planPath, JSON.stringify(plan, null, 2), 'utf8');
+          return {
+            ok: true,
+            mode: 'delta',
+            planPath,
+            stagingDir,
+            packPath: r.destPath,
+            packMetaPath: metaPath,
+            pack,
+            diff,
+            stats: diff.stats,
+            exePatch: pack.exePatch || null,
+            backupDir,
+            size: packSize,
+            attempts: (r.attempt || 0) + 1,
+            message: '增量包已下载并通过校验',
+          };
+        });
+      })
+      .catch((err) =>
+        fallback(
+          (err && err.reason) || 'pack-fetch-failed',
+          '读取增量清单失败：' + (err && err.message ? err.message : String(err))
+        )
+      );
+  }
+
   safeRemove(p) {
     try {
       if (p) this._removeFile(p);
@@ -1421,6 +1576,168 @@ commitPortable(opts) {
     // 安装目录或 exe 文件名含中文时路径会被解码成乱码，导致 NSIS 静默安装不落地（实测缺陷）。
     // v1.6.3：先清空历史日志。日志是跨版本累积的，里头残留的 `helper start` 会让本次握手
     // 在脚本一行未跑的情况下误判成功（表现为「程序退了、版本没变、还没有任何报错」）。
+    try {
+      fs.unlinkSync(logPath);
+    } catch (_) {
+      /* 不存在属正常 */
+    }
+    fs.writeFileSync(helperPath, '\uFEFF' + script, 'utf8');
+const helper = this.spawnHelper(helperPath, logPath);
+    return { ok: true, helperPath, logPath, expectedVersion: expected, child: helper.child, started: helper.started };
+  }
+
+  /**
+   * v1.6.6：生成并启动「增量替换」助手脚本。
+   *
+   * 与全量助手的关键区别：这里不跑安装器，而是按 `patch-plan.json` 逐文件搬：
+   *   备份 → exe 块补丁（可选）→ 覆盖/新增（app.asar 最后）→ 删除旧版多余文件 → 落账 → 校验 → 启动。
+   * 任何一步失败都按备份反向恢复并启动旧版（exit 3/4/5），绝不留「半新半旧」的目录。
+   *
+   * 助手脚本必须保持「无控制台窗口」：仍由 wscript+VBS 隐藏拉起，日志首行仍是 helper start。
+   */
+  commitDelta(opts) {
+    const { planPath, installDir, exeName, pid, expectedVersion } = opts;
+    const helperPath = path.join(this.tempRoot, `dfl-patch-${Date.now()}.ps1`);
+    const logPath = path.join(this.tempRoot, 'dfl-update.log');
+    const targetExe = path.join(installDir, exeName);
+    const expected = String(expectedVersion || '');
+    const script = [
+      "$ErrorActionPreference = 'SilentlyContinue'",
+      `$planPath = ${psQuote(planPath)}`,
+      `$installDir = ${psQuote(installDir)}`,
+      `$target = ${psQuote(targetExe)}`,
+      `$mainPid = ${Number(pid) || 0}`,
+      `$log = ${psQuote(logPath)}`,
+      `$expected = ${psQuote(expected)}`,
+      'function Norm-Ver($v) {',
+      '  $p = ([string]$v).Split([char]46)',
+      '  if ($p.Length -ge 3) { return (($p[0..2]) -join [char]46) }',
+      '  return [string]$v',
+      '}',
+      `Add-Content -LiteralPath $log -Value "$([datetime]::Now) ${HELPER_START_MARKER} pid=$PID mode=patch expected=$expected ps=$($PSVersionTable.PSVersion) host=$($host.Name)" -Encoding UTF8`,
+      // 旧实例没退干净就动文件 = 复制到被占用的 app.asar 上，必然失败；沿用全量同一套解锁逻辑
+      ...buildUnlockBlock('$target', '$log'),
+      // 读计划：助手不做任何判断，只按这份 JSON 搬文件
+      '$plan = $null',
+      'try { $plan = (Get-Content -LiteralPath $planPath -Raw -Encoding UTF8) | ConvertFrom-Json } catch { }',
+      'if ($null -eq $plan) { Add-Content -LiteralPath $log -Value "$([datetime]::Now) patch fail: plan unreadable" -Encoding UTF8; Start-Process -FilePath $target; exit 6 }',
+      'Add-Content -LiteralPath $log -Value "$([datetime]::Now) patch begin version=$($plan.appVersion) writes=$($plan.writes.Count) deletes=$($plan.deletes.Count)" -Encoding UTF8',
+      'New-Item -ItemType Directory -Force -Path $plan.backupDir | Out-Null',
+      // 回滚：把备份里的文件拷回原位；原本不存在的（新增文件）删掉；exe 块写回原字节
+      'function Rollback {',
+      '  Add-Content -LiteralPath $log -Value "$([datetime]::Now) patch rollback begin" -Encoding UTF8',
+      '  foreach ($w in $plan.writes) {',
+      "    $b = Join-Path $plan.backupDir ($w.p -replace '/', '\\')",
+      '    if (Test-Path -LiteralPath $b) { Copy-Item -LiteralPath $b -Destination $w.dst -Force -ErrorAction SilentlyContinue }',
+      '    else { Remove-Item -LiteralPath $w.dst -Force -ErrorAction SilentlyContinue }',
+      '  }',
+      '  foreach ($d in $plan.deletes) {',
+      "    $b = Join-Path $plan.backupDir ($d.p -replace '/', '\\')",
+      '    if (Test-Path -LiteralPath $b) { Copy-Item -LiteralPath $b -Destination $d.dst -Force -ErrorAction SilentlyContinue }',
+      '  }',
+      '  $i = 0',
+      '  foreach ($r in $plan.exePatch.runs) {',
+      '    $bf = Join-Path $plan.backupDir ("__exe-block-" + $i + ".bin")',
+      '    if (Test-Path -LiteralPath $bf) {',
+      '      $exePath2 = Join-Path $installDir $plan.exePatch.p',
+      "      $fs2 = [System.IO.File]::Open($exePath2, 'Open', 'ReadWrite', 'None')",
+      '      try { $fs2.Seek([int64]$r.o, \'Begin\') | Out-Null; $ob = [System.IO.File]::ReadAllBytes($bf); $fs2.Write($ob, 0, $ob.Length) } finally { $fs2.Close() }',
+      '    }',
+      '    $i++',
+      '  }',
+      '  Add-Content -LiteralPath $log -Value "$([datetime]::Now) patch rollback done" -Encoding UTF8',
+      '}',
+      // 1) 先备份所有将被覆盖/删除的文件（新增文件本来不存在，回滚时按「删掉」处理）
+      'foreach ($w in $plan.writes) {',
+      '  if (Test-Path -LiteralPath $w.dst) {',
+      "    $b = Join-Path $plan.backupDir ($w.p -replace '/', '\\')",
+      '    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $b) | Out-Null',
+      '    Copy-Item -LiteralPath $w.dst -Destination $b -Force -ErrorAction SilentlyContinue',
+      '  }',
+      '}',
+      'foreach ($d in $plan.deletes) {',
+      '  if (Test-Path -LiteralPath $d.dst) {',
+      "    $b = Join-Path $plan.backupDir ($d.p -replace '/', '\\')",
+      '    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $b) | Out-Null',
+      '    Copy-Item -LiteralPath $d.dst -Destination $b -Force -ErrorAction SilentlyContinue',
+      '  }',
+      '}',
+      // 2) exe 块补丁：只改版本资源那几百字节，写完回验整文件 SHA-256；不符立即回滚
+      'if (($null -ne $plan.exePatch) -and ($plan.exePatch.runs.Count -gt 0)) {',
+      '  $exePath = Join-Path $installDir $plan.exePatch.p',
+      '  $len = 0',
+      '  try { $len = (Get-Item -LiteralPath $exePath).Length } catch { }',
+      '  if ([int64]$len -ne [int64]$plan.exePatch.s) {',
+      '    Add-Content -LiteralPath $log -Value "$([datetime]::Now) patch exe skip size=$len expected=$($plan.exePatch.s)" -Encoding UTF8',
+      '  } else {',
+      '    $fs = $null',
+      '    try {',
+      "      $fs = [System.IO.File]::Open($exePath, 'Open', 'ReadWrite', 'None')",
+      '      $i = 0',
+      '      foreach ($r in $plan.exePatch.runs) {',
+      "        $bytes = [Convert]::FromBase64String($r.d)",
+      "        $fs.Seek([int64]$r.o, 'Begin') | Out-Null",
+      '        $orig = New-Object byte[] $bytes.Length',
+      '        $got = $fs.Read($orig, 0, $bytes.Length)',
+      '        $bf = Join-Path $plan.backupDir ("__exe-block-" + $i + ".bin")',
+      '        [System.IO.File]::WriteAllBytes($bf, $orig)',
+      "        $fs.Seek([int64]$r.o, 'Begin') | Out-Null",
+      '        $fs.Write($bytes, 0, $bytes.Length)',
+      '        $i++',
+      '      }',
+      '    } finally { if ($fs) { $fs.Close() } }',
+      "    $sha = ''",
+      '    try { $sha = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLower() } catch { }',
+      '    if ($sha -ne ([string]$plan.exePatch.newH).ToLower()) {',
+      '      Add-Content -LiteralPath $log -Value "$([datetime]::Now) patch exe-block mismatch sha=$sha" -Encoding UTF8',
+      '      Rollback',
+      '      Start-Process -FilePath $target',
+      '      exit 5',
+      '    }',
+      '    Add-Content -LiteralPath $log -Value "$([datetime]::Now) patch exe-block ok" -Encoding UTF8',
+      '  }',
+      '}',
+      // 3) 逐文件覆盖/新增（app.asar 在计划里已排最后 = 版本切换点）
+      '$failed = $false',
+      'foreach ($w in $plan.writes) {',
+      '  try {',
+      '    $dir = Split-Path -Parent $w.dst',
+      '    if ($dir) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }',
+      '    Copy-Item -LiteralPath $w.src -Destination $w.dst -Force -ErrorAction Stop',
+      '    $h = (Get-FileHash -LiteralPath $w.dst -Algorithm SHA256).Hash.ToLower()',
+      '    if ($h -ne ([string]$w.h).ToLower()) { throw "sha256 mismatch" }',
+      '    Add-Content -LiteralPath $log -Value "$([datetime]::Now) patch file $($w.p)" -Encoding UTF8',
+      '  } catch {',
+      '    Add-Content -LiteralPath $log -Value "$([datetime]::Now) patch file fail $($w.p): $($_.Exception.Message)" -Encoding UTF8',
+      '    $failed = $true',
+      '    break',
+      '  }',
+      '}',
+      'if ($failed) { Rollback; Start-Process -FilePath $target; exit 3 }',
+      // 4) 删除新版已不要的旧文件（单个删不掉只留痕：残留不影响运行）
+      'foreach ($d in $plan.deletes) {',
+      '  try { Remove-Item -LiteralPath $d.dst -Force -ErrorAction Stop; Add-Content -LiteralPath $log -Value "$([datetime]::Now) patch delete $($d.p)" -Encoding UTF8 }',
+      '  catch { Add-Content -LiteralPath $log -Value "$([datetime]::Now) patch delete fail $($d.p): $($_.Exception.Message)" -Encoding UTF8 }',
+      '}',
+      // 5) 落账：写 resources/pack-manifest.json，供装后复测与下次增量比对
+      'try {',
+      '  $json = $plan.manifest | ConvertTo-Json -Depth 6',
+      "  [System.IO.File]::WriteAllText($plan.manifestPath, $json, (New-Object System.Text.UTF8Encoding($false)))",
+      '} catch { }',
+      // 6) 启动前校验版本（启动后再回滚会出现两个实例，故把校验放在启动前）
+      "  $manifestVer = ''",
+      'try { $manifestVer = [string]((Get-Content -LiteralPath $plan.manifestPath -Raw -Encoding UTF8) | ConvertFrom-Json).appVersion } catch { }',
+      "  $exeVer = ''",
+      'try { $exeVer = [string]((Get-Item -LiteralPath $target).VersionInfo.FileVersion) } catch { }',
+      'Add-Content -LiteralPath $log -Value "$([datetime]::Now) patch done version=$manifestVer exe=$exeVer expected=$expected" -Encoding UTF8',
+      'if ((Norm-Ver $manifestVer) -ne (Norm-Ver $expected)) { Rollback; Start-Process -FilePath $target; exit 4 }',
+      // 7) 启动新版并清理备份（成功才清；失败路径的备份留给用户/日志定位）
+      'Start-Process -FilePath $target',
+      'Remove-Item -LiteralPath $plan.backupDir -Recurse -Force -ErrorAction SilentlyContinue',
+      'exit 0',
+      '',
+    ].join('\r\n');
+    // v1.6.3 教训：先清历史日志，避免上次残留的 helper start 让本次握手误判成功
     try {
       fs.unlinkSync(logPath);
     } catch (_) {

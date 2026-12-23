@@ -62,6 +62,8 @@ let updateWindow = null;
 // v1.5.8：更新任务状态（下载阶段与安装准备阶段严格分离）
 // { state:'downloading'|'verified'|'failed', kind, info, staged, abortBox, lastStatus, result }
 let updateTask = null;
+// v1.6.6：增量失败的版本记在这里——同版本后续重试直接走全量，省掉一次必然失败的增量请求
+let deltaBlockedVersion = '';
 // v1.4：设置窗口（关闭窗口行为）
 let settingsWindow = null;
 
@@ -794,7 +796,39 @@ async function runDownloadPhase(force) {
     });
   };
 
-  let staged;
+  // v1.6.6：优先走增量——只下载「本版业务文件小包」（几百 KB）。任一步不成立就静默回退全量，
+  // 用户看到的仍是熟悉的下载/校验流程；只有全量也失败才算失败（升级不得失败）。
+  let staged = null;
+  const allowDelta =
+    kind === 'installer' &&
+    info.sourceKind === 'remote' &&
+    !!info.manifest &&
+    !(deltaBlockedVersion && deltaBlockedVersion === String(info.latestVersion || ''));
+  if (allowDelta) {
+    try {
+      const installDir = path.dirname(process.env.PORTABLE_EXECUTABLE_FILE || app.getPath('exe'));
+      const delta = await updater.stageDelta(info.manifest, info.sourceUrl, installDir, onProgress, {
+        abortBox,
+        exeName: path.basename(app.getPath('exe')),
+      });
+      if (delta && delta.ok && delta.mode === 'delta' && !delta.noop) {
+        staged = delta;
+      } else {
+        // 记下「这个版本别再试增量」：后续重试直接走全量，省掉一次必然失败的几百 KB 请求
+        deltaBlockedVersion = String(info.latestVersion || '');
+        sendUpdateStatus({
+          stage: 'fallback-full',
+          reason: (delta && delta.reason) || 'delta-unavailable',
+          message: '正在改用完整安装包下载',
+        });
+      }
+    } catch (err) {
+      deltaBlockedVersion = String(info.latestVersion || '');
+      sendUpdateStatus({ stage: 'fallback-full', reason: 'delta-error', message: '增量更新异常，改用完整安装包' });
+    }
+  }
+
+  if (!staged) {
   try {
     if (info.sourceKind === 'remote') {
       if (!info.manifest) {
@@ -813,6 +847,7 @@ async function runDownloadPhase(force) {
     }
   } catch (err) {
     staged = { ok: false, reason: 'io', message: '下载安装包异常：' + (err && err.message ? err.message : String(err)) };
+  }
   }
 
   // 用户退出 App 触发的取消：不算校验失败，任务作废、残件已删
@@ -848,14 +883,24 @@ async function runDownloadPhase(force) {
     ok: true,
     stage: 'verified',
     mode: kind,
+    // v1.6.6：delta = 只下差异包、按清单在安装目录内增/替/删；full = 完整安装包
+    updateMode: staged.mode === 'delta' ? 'delta' : 'full',
+    delta: staged.mode === 'delta' ? { stats: staged.stats || {}, exePatch: !!staged.exePatch } : null,
     tempPath: staged.tempPath,
     size: staged.size,
     attempts: staged.attempts,
     latestVersion: info.latestVersion,
-    message: '下载完成，文件大小与 SHA-256 校验通过',
+    message: staged.mode === 'delta' ? '增量文件下载完成并通过 SHA-256 校验' : '下载完成，文件大小与 SHA-256 校验通过',
   };
   updateTask = Object.assign({}, updateTask, { state: 'verified', staged, result: ready });
-  sendUpdateStatus({ stage: 'verified', size: staged.size, attempts: staged.attempts, latestVersion: info.latestVersion });
+  sendUpdateStatus({
+    stage: 'verified',
+    size: staged.size,
+    attempts: staged.attempts,
+    latestVersion: info.latestVersion,
+    updateMode: ready.updateMode,
+    delta: ready.delta,
+  });
   return ready;
 }
 
@@ -948,6 +993,15 @@ async function commitUpdate() {
     const pid = process.pid;
     if (portable) {
       helper = updater.commitPortable({ tempPath: installerPath, originalExe, pid, expectedVersion });
+    } else if (staged && staged.mode === 'delta' && staged.planPath) {
+      // v1.6.6：增量替换——助手按 patch-plan.json 备份/覆盖/删除/落账，失败自动回滚
+      helper = updater.commitDelta({
+        planPath: staged.planPath,
+        installDir,
+        exeName: path.basename(originalExe),
+        pid,
+        expectedVersion,
+      });
     } else {
       helper = updater.commitInstaller({ tempPath: installerPath, installDir, exeName: path.basename(originalExe), pid, expectedVersion });
     }
@@ -976,7 +1030,7 @@ async function commitUpdate() {
       installerPath,
       logPath: (helper && helper.logPath) || '',
       installDir,
-      mode: kind,
+      mode: (staged && staged.mode) || kind,
     });
   } catch (_) {
     /* 记不下也不阻断升级：脚本已在跑 */
@@ -1518,6 +1572,8 @@ if (!gotLock) {
       ok: true,
       state: updateTask.state,
       kind: updateTask.kind,
+      // v1.6.6：重开更新窗时能恢复「这次是增量还是完整包」
+      updateMode: (updateTask.staged && updateTask.staged.mode) || '',
       latestVersion: (updateTask.info && updateTask.info.latestVersion) || '',
       lastStatus: updateTask.lastStatus || null,
       result: updateTask.result || null,

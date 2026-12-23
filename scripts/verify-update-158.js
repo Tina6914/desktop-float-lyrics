@@ -398,7 +398,11 @@ function leftovers(dir) {
   t('V7 脚本内中文安装目录完好', b1.toString('utf8').indexOf(cnDir) >= 0 && b2.toString('utf8').indexOf(path.join(cnDir, '桌面悬浮歌词.exe')) >= 0);
   t('V7 去 BOM 后首行为预期语句', b1.toString('utf8').replace(/^\uFEFF/, '').split('\r\n')[0] === "$ErrorActionPreference = 'SilentlyContinue'");
   t('V7 助手脚本确实被拉起（两次）', spawned.length === 2, String(spawned.length));
-  t('V7 源码两处写盘均带 BOM 前缀', (upSrc.match(/fs\.writeFileSync\(helperPath, '\\uFEFF' \+ script/g) || []).length === 2, String((upSrc.match(/fs\.writeFileSync\(helperPath/g) || []).length));
+  // v1.6.6：助手脚本从「安装版 + 便携版」两段增加到三段（新增增量替换），
+  // 断言口径改为「写盘次数 = 带 BOM 次数且不少于 3」，原意图（每个 ps1 都必须带 BOM）不变、覆盖更全
+  const helperWrites = (upSrc.match(/fs\.writeFileSync\(helperPath/g) || []).length;
+  const helperBomWrites = (upSrc.match(/fs\.writeFileSync\(helperPath, '\\uFEFF' \+ script/g) || []).length;
+  t('V7 源码每处写盘均带 BOM 前缀（安装/便携/增量）', helperWrites >= 3 && helperWrites === helperBomWrites, helperWrites + '/' + helperBomWrites);
 
   /* ===== V8 安装版与便携版同一时序 ===== */
   lines.push('--- V8 安装版与便携版流程 ---');
@@ -437,8 +441,9 @@ function leftovers(dir) {
   t('V11 渲染层填简略内容并默认收起', updJs.indexOf('els.updateSummary.textContent = res.summary') >= 0 && updJs.indexOf('els.logDetails.open = false') >= 0);
   t('V11 设置页只读展示更新来源', setHtml.indexOf('id="updateSourceText"') >= 0 && setJs.indexOf('renderSource(') >= 0);
 
-  // 安装前解锁（M4/r85）：两段助手脚本都必须先结束旧实例并等待目标 exe 可写
-  t('V11 存在解锁片段构造函数且被两处引用', upSrc.indexOf('function buildUnlockBlock(') >= 0 && (upSrc.match(/\.\.\.buildUnlockBlock\(/g) || []).length === 2);
+  // 安装前解锁（M4/r85）：每段助手脚本都必须先结束旧实例并等待目标 exe 可写
+  // v1.6.6：引用点由两处增至三处（安装版 / 便携版 / 增量替换）
+  t('V11 存在解锁片段构造函数且被三处引用（安装/便携/增量）', upSrc.indexOf('function buildUnlockBlock(') >= 0 && (upSrc.match(/\.\.\.buildUnlockBlock\(/g) || []).length === 3);
   t('V11 解锁片段含强制结束与轮询判定', upSrc.indexOf('Stop-Process -Name $exeName') >= 0 && upSrc.indexOf('Test-FileLocked') >= 0
     && upSrc.indexOf('Wait-Process -Id $mainPid -Timeout 15') >= 0 && upSrc.indexOf('for ($i = 0; $i -lt 24; $i++)') >= 0);
   t('V11 仍占用时中止安装并写日志（不静默失败）', upSrc.indexOf('if (-not $unlocked) {') >= 0 && upSrc.indexOf('exit 3') >= 0 && upSrc.indexOf('still locked') >= 0);
@@ -621,12 +626,13 @@ function leftovers(dir) {
   // 口径改为白名单：上一版（1.5.8）的 updater/settings/main/preload 已提交，工作区不再包含它们；
   // 再要求「四个文件都出现在改动清单」会把正常的补丁版判成失败。改为「改动只能落在允许范围内」。
   // v1.6.5：下载速度/ETA 的纯函数模块 js/rate.js 属更新链路 UI，纳入白名单
-  const ALLOW_PREFIX = ['renderer/update.', 'renderer/settings.', 'js/updater.js', 'js/rate.js', 'js/settings.js', 'main.js', 'preload.js',
+  const ALLOW_PREFIX = ['renderer/update.', 'renderer/settings.', 'js/updater.js', 'js/rate.js', 'js/settings.js', 'js/patch.js', 'js/zip.js', 'main.js', 'preload.js',
     'package.json', 'CHANGELOG.md', 'version.json', 'scripts/', '.gitignore', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md', '更新分发', '更新助手拉起'];
   // v1.6.2：每版都会新增按版本命名的中文工作文档（如 `v1.6.2-空版本-工作文档.md`）。
   // 工作文档是过程物料、非产品改动，按后缀放行，避免逐版往白名单里钉文件名。
   // v1.6.3：改动清单 / 诊断文档同样属过程物料，按 `-工作文档.md` / `更新助手拉起…` 前缀放行。
-  const inScope = (f) => ALLOW_PREFIX.some((p) => f.indexOf(p) === 0) || /-工作文档\.md$/.test(f);
+  // v1.6.6：`-改动清单与测试计划.md` 与 `-工作文档.md` 同为过程物料（按后缀放行，不逐版钉文件名）
+  const inScope = (f) => ALLOW_PREFIX.some((p) => f.indexOf(p) === 0) || /-工作文档\.md$/.test(f) || /-改动清单与测试计划\.md$/.test(f);
   t('V10 改动全部落在更新链路 UI / 样式 / 版本与测试脚本范围内', touched.every(inScope), touched.filter((f) => !inScope(f)).join(' | ') || '无越界文件');
 
   /* ===== V14 v1.6.0 升级失败可感知（助手启动回执 / 安装结果闭环 / 手动兜底） ===== */
@@ -654,7 +660,8 @@ function leftovers(dir) {
   t('V14 便携版替换后同样核对版本',
     upSrc.indexOf('portable version=$actual expected=$expected') >= 0 && upSrc.indexOf('portable version mismatch') >= 0);
   t('V14 版本号归一为三段再比较（规避 1.6.0 与 1.6.0.0）',
-    upSrc.indexOf('function Norm-Ver($v)') >= 0 && (upSrc.match(/function Norm-Ver\(\$v\)/g) || []).length === 2);
+    // v1.6.6：三段助手脚本各自定义一次（安装版 / 便携版 / 增量替换）
+    upSrc.indexOf('function Norm-Ver($v)') >= 0 && (upSrc.match(/function Norm-Ver\(\$v\)/g) || []).length >= 3);
 
   // 3) 主进程不静默 + 手动兜底
   t('V14 失败态置 interrupted 并回传安装包路径',
