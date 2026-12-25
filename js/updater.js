@@ -30,6 +30,11 @@ const { URL } = require('node:url');
 // v1.5.8：内置官方更新源（固定网络源）、远程地址与调试目录判定统一取自 settings 模块，避免两处硬分叉
 const { DEFAULT_UPDATE_SOURCE_URL, isRemoteSource, looksLikeLocalPath } = require('./settings');
 
+// v1.8.1：增量解包失败重试 1 次——瞬时文件占用、杀软实时扫描这类一次性原因，重解即可；
+// 两次都失败才回退全量，并把最后一次的 code/errno 写进 dfl-delta.log。
+const EXTRACT_ATTEMPTS = 2;
+const EXTRACT_RETRY_DELAY_MS = 250;
+
 /** 版本号解析：允许前缀 v/V，忽略非数字段 */
 function parseVersion(value) {
   return String(value == null ? '' : value)
@@ -1334,11 +1339,28 @@ class Updater {
    */
   stageDelta(manifest, manifestUrl, installDir, onProgress, options) {
     const o = options || {};
-    const fallback = (reason, message) => ({ ok: false, fallback: true, reason, message });
+    // v1.8.1：每个阶段与失败原因都落 dfl-delta.log。1.7.0→1.8.0 真机在「解包写首个文件」
+    // 失败后静默回退，现场只剩空 staging 目录，OS 错误文本无从取证——从这里开始全程留痕。
+    const diag = require('./delta-diag');
+    const logger = diag.createDeltaLogger(this.tempRoot);
+    const startedAt = Date.now();
+    const fallback = (reason, message, extra) => {
+      logger.write('fallback', Object.assign({ reason, message, ms: Date.now() - startedAt }, extra || {}));
+      return { ok: false, fallback: true, reason, message };
+    };
     const version = String((manifest && manifest.version) || '');
     const packName = String((manifest && manifest.packPath) || '').trim();
     const packSize = Number(manifest && manifest.packSize) || 0;
     const packSha = String((manifest && manifest.packSha256) || '').trim();
+    logger.write('start', {
+      version,
+      pack: packName,
+      size: packSize,
+      sha: packSha.slice(0, 12),
+      installDir,
+      electron: String((process.versions && process.versions.electron) || ''),
+      tempRoot: this.tempRoot,
+    });
 
     if (!version || !packName || !packSize || !packSha) {
       return Promise.resolve(fallback('pack-missing', '更新清单没有可用的增量包信息'));
@@ -1381,50 +1403,110 @@ class Updater {
         } catch (_) {
           /* 落盘失败不影响后续：内存里这份照样能用 */
         }
+        logger.write('manifest-ok', {
+          files: pack.files.length,
+          fullOnly: pack.fullOnly === true,
+          runtimeBase: String(pack.runtimeBase || ''),
+        });
 
         // 2) 下载小包（大小由 downloadFile 卡死，SHA-256 在这里比对）
         return this.downloadPackage(packUrl, 'pack', packName, packSize, onProgress, {
           abortBox: o.abortBox,
           maxRetries: o.maxRetries,
           version,
-        }).then((r) => {
+        }).then(async (r) => {
           if (!r || !r.ok) {
             const code = (r && r.err && r.err.code) || 'network';
-            return fallback('pack-' + code, '增量包下载失败（' + code + '），改用完整安装包');
+            return fallback('pack-' + code, '增量包下载失败（' + code + '），改用完整安装包', {
+              errCode: code,
+              attempts: (r && r.attempt) || 0,
+            });
           }
           const actual = String((r.res && r.res.sha256) || '');
           if (actual.toLowerCase() !== packSha.toLowerCase()) {
             return fallback('pack-hash-mismatch', '增量包 SHA-256 校验不符');
           }
+          logger.write('pack-ok', { bytes: packSize, attempts: (r.attempt || 0) + 1, ms: Date.now() - startedAt });
+          // v1.8.1：包已完整落盘，断点 sidecar 不再有用（1.8.0 现场就残留过 124 B 的 .part.json）
+          this.safeRemove(r.destPath + '.part.json');
 
           // 3) 解包到 staging（先清空，避免上一轮残件混进来）
-          try {
-            fs.rmSync(stagingDir, { recursive: true, force: true });
-            fs.mkdirSync(stagingDir, { recursive: true });
-            zip.extractTo(fs.readFileSync(r.destPath), stagingDir);
-          } catch (err) {
-            return fallback('pack-extract-failed', '增量包解压失败：' + (err && err.message ? err.message : String(err)));
+          // v1.8.1：失败重试 1 次；两次都失败才回退，并记录最后一次的 code/errno/syscall/path
+          const buf = fs.readFileSync(r.destPath);
+          let written = null;
+          let lastErr = null;
+          for (let attempt = 1; attempt <= EXTRACT_ATTEMPTS; attempt += 1) {
+            const at = Date.now();
+            try {
+              fs.rmSync(stagingDir, { recursive: true, force: true });
+              fs.mkdirSync(stagingDir, { recursive: true });
+              logger.write('extract-start', { attempt, bytes: buf.length });
+              written = zip.extractTo(buf, stagingDir);
+              logger.write('extract-ok', { attempt, files: written.length, ms: Date.now() - at });
+              lastErr = null;
+              break;
+            } catch (err) {
+              lastErr = err;
+              logger.write('extract-failed', {
+                attempt,
+                code: (err && err.code) || '',
+                errno: (err && err.errno) || '',
+                syscall: (err && err.syscall) || '',
+                path: (err && err.path) || '',
+                ms: Date.now() - at,
+                msg: err && err.message ? err.message : String(err),
+              });
+              if (attempt < EXTRACT_ATTEMPTS) {
+                await new Promise((resolve) => setTimeout(resolve, EXTRACT_RETRY_DELAY_MS));
+              }
+            }
+          }
+          if (lastErr) {
+            return fallback(
+              'pack-extract-failed',
+              '增量包解压失败：' + (lastErr.message || String(lastErr)),
+              {
+                tries: EXTRACT_ATTEMPTS,
+                errCode: lastErr.code || '',
+                errno: lastErr.errno || '',
+                written: written ? written.length : 0,
+              }
+            );
           }
 
           // 4) 校验解包内容：清单里每个文件都必须字节一致（不做「部分可用」的将就）
           const veri = patch.verifyStaging(stagingDir, pack.files);
+          logger.write('verify', { ok: veri.ok, problems: (veri.problems || []).length });
           if (!veri.ok) {
             const first = veri.problems[0] || {};
             return fallback(
               'pack-content-mismatch',
-              '增量包内容校验失败：' + String(first.p || '') + '（' + String(first.why || '') + '）'
+              '增量包内容校验失败：' + String(first.p || '') + '（' + String(first.why || '') + '）',
+              { file: String(first.p || ''), why: String(first.why || ''), problems: (veri.problems || []).length }
             );
           }
 
           // 5) 扫描安装目录并求差集
           const scan = patch.scanInstallDir(installDir);
+          logger.write('scan', { ok: scan.ok, files: (scan.files || []).length, reason: scan.reason || '' });
           if (!scan.ok) return fallback(scan.reason || 'scan-failed', scan.message || '无法扫描安装目录');
           const diff = patch.planDiff(pack, scan.files);
           if (!diff.ok) {
-            return fallback(diff.reason || 'delta-too-big', '本次差异面超过安全阈值，改用完整安装包');
+            return fallback(diff.reason || 'delta-too-big', '本次差异面超过安全阈值，改用完整安装包', {
+              stats: JSON.stringify(diff.stats || {}),
+            });
           }
+          logger.write('diff', {
+            stats: JSON.stringify(diff.stats || {}),
+            toWrite: (diff.toWrite || [])
+              .map((x) => (x && (x.p || x.name)) || '')
+              .filter(Boolean)
+              .slice(0, 10)
+              .join(','),
+          });
           const needExePatch = !!(pack.exePatch && Array.isArray(pack.exePatch.runs) && pack.exePatch.runs.length);
           if (!diff.toWrite.length && !diff.toDelete.length && !needExePatch) {
+            logger.write('done', { mode: 'delta', noop: true, ms: Date.now() - startedAt });
             return { ok: true, mode: 'delta', noop: true, stats: diff.stats, message: '安装目录已与新版一致' };
           }
 
@@ -1447,6 +1529,12 @@ class Updater {
           });
           const planPath = path.join(this.tempRoot, 'patch-plan.json');
           fs.writeFileSync(planPath, JSON.stringify(plan, null, 2), 'utf8');
+          logger.write('done', {
+            mode: 'delta',
+            planPath,
+            stats: JSON.stringify(diff.stats || {}),
+            ms: Date.now() - startedAt,
+          });
           return {
             ok: true,
             mode: 'delta',

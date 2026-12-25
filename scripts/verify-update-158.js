@@ -626,7 +626,8 @@ function leftovers(dir) {
   // 口径改为白名单：上一版（1.5.8）的 updater/settings/main/preload 已提交，工作区不再包含它们；
   // 再要求「四个文件都出现在改动清单」会把正常的补丁版判成失败。改为「改动只能落在允许范围内」。
   // v1.6.5：下载速度/ETA 的纯函数模块 js/rate.js 属更新链路 UI，纳入白名单
-  const ALLOW_PREFIX = ['renderer/update.', 'renderer/settings.', 'js/updater.js', 'js/rate.js', 'js/settings.js', 'js/patch.js', 'js/zip.js', 'main.js', 'preload.js',
+  // v1.8.1：增量诊断日志与回退文案模块 js/delta-diag.js 同属更新链路，纳入白名单
+  const ALLOW_PREFIX = ['renderer/update.', 'renderer/settings.', 'js/updater.js', 'js/rate.js', 'js/delta-diag.js', 'js/settings.js', 'js/patch.js', 'js/zip.js', 'main.js', 'preload.js',
     'package.json', 'CHANGELOG.md', 'version.json', 'scripts/', '.gitignore', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md', '更新分发', '更新助手拉起'];
   // v1.6.2：每版都会新增按版本命名的中文工作文档（如 `v1.6.2-空版本-工作文档.md`）。
   // 工作文档是过程物料、非产品改动，按后缀放行，避免逐版往白名单里钉文件名。

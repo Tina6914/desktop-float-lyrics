@@ -545,7 +545,8 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       // v1.6.6：增量不可用时静默切换全量——用户只需知道「正在下完整安装包」，不当作失败
       if (status.stage === 'fallback-full') {
-        setStatus('增量更新不可用，正在下载完整安装包…', 'has-update');
+        // v1.8.1：显示主进程按 reason 生成的具体原因，不再笼统说“不可用”
+        setStatus(status.message || '增量更新不可用，正在下载完整安装包…', 'has-update');
         return;
       }
       if (status.stage === 'await-user') {

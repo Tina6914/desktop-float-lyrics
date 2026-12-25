@@ -477,8 +477,10 @@ check('installer 助手脚本包含安装包路径、安装目录、目标 exe',
   assert.match(script, /exit 3/);
   assert.ok(script.includes('staged-setup.exe'));
   assert.ok(script.includes('桌面悬浮歌词.exe'));
-  assert.strictEqual(captured.length, 1);
-  assert.strictEqual(captured[0].cmd, 'powershell.exe');
+assert.strictEqual(captured.length, 1);
+  // v1.6.5 起默认拉起通道改为 wscript + VBS（GUI 子系统 + SW_HIDE，升级重启阶段零控制台闪窗），
+  // cmd/powershell 中继降为兜底；此处跟随默认通道，兜底路径由 verify-update-165 覆盖。
+  assert.strictEqual(captured[0].cmd, 'wscript.exe');
 });
 check('portable 助手脚本等待退出后覆盖原 portable exe 再启动', () => {
   const updater = makeUpdater('1.1.0', { spawn: () => ({ unref() {} }) });

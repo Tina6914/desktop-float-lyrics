@@ -11,6 +11,8 @@ const { LibraryIndex } = require('./js/library');
 const { PipelineManager } = require('./js/pipeline');
 const { LyricsCache } = require('./js/lyrics-cache');
 const { Updater, UPDATE_INTENT_TTL_MS } = require('./js/updater');
+// v1.8.1：增量回退时把「为什么」带出界面，便于用户截图回传与日志对账
+const { deltaReasonText } = require('./js/delta-diag');
 
 process.on('uncaughtException', (err) => {
   const text = `[${new Date().toISOString()}] uncaughtException: ${err && err.stack ? err.stack : String(err)}\n`;
@@ -826,15 +828,21 @@ async function runDownloadPhase(force) {
       } else {
         // 记下「这个版本别再试增量」：后续重试直接走全量，省掉一次必然失败的几百 KB 请求
         deltaBlockedVersion = String(info.latestVersion || '');
+        const reason = (delta && delta.reason) || 'delta-unavailable';
         sendUpdateStatus({
           stage: 'fallback-full',
-          reason: (delta && delta.reason) || 'delta-unavailable',
-          message: '正在改用完整安装包下载',
+          reason,
+          // v1.8.1：不再只说“正在改用完整安装包”，把具体原因讲出来（同时写进 dfl-delta.log）
+          message: '增量更新不可用（' + deltaReasonText(reason) + '），正在下载完整安装包…',
         });
       }
     } catch (err) {
       deltaBlockedVersion = String(info.latestVersion || '');
-      sendUpdateStatus({ stage: 'fallback-full', reason: 'delta-error', message: '增量更新异常，改用完整安装包' });
+      sendUpdateStatus({
+        stage: 'fallback-full',
+        reason: 'delta-error',
+        message: '增量更新不可用（' + deltaReasonText('delta-error') + '），正在下载完整安装包…',
+      });
     }
   }
 
