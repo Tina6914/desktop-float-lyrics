@@ -515,3 +515,43 @@ body {
 [hidden] {
   display: none !important;
 }
+
+/* ---------------- v1.8.0：标题栏最小化按钮 / 预览行序号 ---------------- */
+
+.win-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  -webkit-app-region: no-drag;
+}
+
+.min-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.65);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.min-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+/* 行首序号：按预览行顺序 ①…⑳ / ㉑…㊿ / (51)… */
+.prow-index {
+  flex: 0 0 auto;
+  width: 18px;
+  text-align: right;
+  font-size: 11px;
+  line-height: 1;
+  color: rgba(255, 255, 255, 0.34);
+  font-variant-numeric: tabular-nums;
+}

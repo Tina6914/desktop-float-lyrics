@@ -22,6 +22,7 @@ const api = window.lyricsAPI;
 const els = {
   windowTitle: document.getElementById('windowTitle'),
   closeBtn: document.getElementById('closeBtn'),
+  minBtn: document.getElementById('minBtn'),
   confirmView: document.getElementById('confirmView'),
   confirmQuestion: document.getElementById('confirmQuestion'),
   confirmTrack: document.getElementById('confirmTrack'),
@@ -660,6 +661,14 @@ function onTimeBlur(rowId, which, input) {
 }
 
 // 渲染左侧预览区：每行 = 角色徽标 + 可编辑起止时间 + 可编辑文本 + 删除按钮
+// v1.8.0：预览行首序号——1–20 ①–⑳、21–50 ㉑–㊿、51 起 (51)…
+function previewIndexLabel(n) {
+  if (n >= 1 && n <= 20) return String.fromCharCode(0x2460 + n - 1);
+  if (n >= 21 && n <= 35) return String.fromCharCode(0x3251 + n - 21);
+  if (n >= 36 && n <= 50) return String.fromCharCode(0x32b1 + n - 36);
+  return `(${n})`;
+}
+
 function renderPreview() {
   const list = els.previewList;
   list.replaceChildren();
@@ -673,13 +682,19 @@ function renderPreview() {
     return;
   }
 
-  let lastGroup = null;
-  editor.rows.forEach((row) => {
+let lastGroup = null;
+  editor.rows.forEach((row, rowIndex) => {
     const div = document.createElement('div');
     div.className = `prow ${row.role}`;
     if (lastGroup !== null && row.group !== lastGroup) div.classList.add('group-gap');
     lastGroup = row.group;
     div.dataset.id = String(row.id);
+
+    // v1.8.0：行首显示「第几句」序号，随行增删 / 导入自动重排
+    const index = document.createElement('span');
+    index.className = 'prow-index';
+    index.textContent = previewIndexLabel(rowIndex + 1);
+    div.appendChild(index);
 
     const role = document.createElement('span');
     role.className = 'prow-role';
@@ -776,6 +791,7 @@ function render(data) {
 
 /* ---------------- 事件 ---------------- */
 
+els.minBtn.addEventListener('click', () => api.prompt.minimize());
 els.closeBtn.addEventListener('click', () => api.prompt.close());
 
 els.btnNo.addEventListener('click', () => api.prompt.confirm(confirmKind === 'save-overwrite' ? 'keep' : 'no'));

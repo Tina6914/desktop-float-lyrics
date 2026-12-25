@@ -114,8 +114,12 @@ contextBridge.exposeInMainWorld('lyricsAPI', {
       const value = typeof mode === 'string' ? mode : mode ? 'full' : 'no';
       ipcRenderer.send('prompt:confirm', value);
     },
-    submitImport(text) {
+submitImport(text) {
       ipcRenderer.send('prompt:submit-import', String(text || ''));
+    },
+    // v1.8.0：标题栏「–」普通最小化（最小化瞬间临时放开任务栏，还原后收回）
+    minimize() {
+      ipcRenderer.send('prompt:minimize');
     },
     close() {
       ipcRenderer.send('prompt:close');

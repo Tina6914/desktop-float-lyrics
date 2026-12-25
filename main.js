@@ -407,9 +407,10 @@ function ensurePromptWindow() {
     show: false,
     frame: false,
     transparent: false,
-    resizable: false,
+resizable: false,
     maximizable: false,
-    minimizable: false,
+    // v1.8.0：新增标题栏「–」普通最小化
+    minimizable: true,
     fullscreenable: false,
     alwaysOnTop: true,
     skipTaskbar: true,
@@ -425,6 +426,14 @@ function ensurePromptWindow() {
 
   promptWindow.setAlwaysOnTop(true, 'screen-saver');
   promptWindow.loadFile(path.join(__dirname, 'renderer', 'prompt.html'));
+
+// v1.8.0：最小化期间临时放开任务栏（常态 skipTaskbar:true 不占任务栏），还原后收回
+  promptWindow.on('minimize', () => {
+    if (promptWindow && !promptWindow.isDestroyed()) promptWindow.setSkipTaskbar(false);
+  });
+  promptWindow.on('restore', () => {
+    if (promptWindow && !promptWindow.isDestroyed()) promptWindow.setSkipTaskbar(true);
+  });
 
   promptWindow.on('closed', () => {
     promptWindow = null;
@@ -539,9 +548,10 @@ function openCacheEditWindow(data) {
     return;
   }
 
-  cacheEditWindow = new BrowserWindow({
+cacheEditWindow = new BrowserWindow({
     width: 560,
-    height: 640,
+    // v1.8.0：底部新增「导入 / 修正片段」区，加高避免列表可视区过窄（列表仍滚动）
+    height: 720,
     show: false,
     frame: false,
     transparent: false,
@@ -1455,8 +1465,15 @@ if (!gotLock) {
     event.reply('prompt:import-result', result);
   });
 
-  ipcMain.on('prompt:close', () => {
+ipcMain.on('prompt:close', () => {
     closePrompt();
+  });
+
+  // v1.8.0：标题栏「–」最小化——先放开 skipTaskbar 再 minimize，保证任务栏图标可点回
+  ipcMain.on('prompt:minimize', () => {
+    if (!promptWindow || promptWindow.isDestroyed()) return;
+    promptWindow.setSkipTaskbar(false);
+    promptWindow.minimize();
   });
 
   // 阶段 4-1：缓存列表查询（渲染进程通过 invoke 拿取）

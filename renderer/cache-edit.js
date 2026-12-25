@@ -27,6 +27,9 @@ const els = {
   btnAddConfirm: document.getElementById('btnAddConfirm'),
   btnAddCancel: document.getElementById('btnAddCancel'),
   swapHint: document.getElementById('swapHint'),
+  importText: document.getElementById('importText'),
+  importHint: document.getElementById('importHint'),
+  btnImport: document.getElementById('btnImport'),
 };
 
 let rowSeq = 1;
@@ -472,6 +475,148 @@ function addRowFromModal() {
   renderList();
 }
 
+/* ---------------- v1.8.0：导入 / 修正片段（与识别预览窗右栏同形态） ---------------- */
+
+// 解析规则对齐识别预览窗 parseFragment：空行分组、主音轨结束可选、副音轨必须带结束时间
+const IMPORT_TIME = '(\\d{1,3}):(\\d{2}):(\\d{2})(?:[.:](\\d{1,3}))?';
+const IMPORT_LINE_RE = new RegExp('^\\s*(主音轨|副音轨)\\s*\\[\\s*' + IMPORT_TIME + '\\s*\\]\\s*(.*)$');
+// 末尾任意 [....] 均视为结束时间标记，内容必须能解析为 hh:mm:ss(.xx)，否则该行报错跳过
+const IMPORT_TRAIL_ANY_RE = /^(.*?)\s*\[\s*([^\]]*?)\s*\]\s*$/;
+
+function parseImportTime(h, m, s, frac) {
+  const hh = Number(h);
+  const mm = Number(m);
+  const ss = Number(s);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm) || !Number.isFinite(ss) || mm > 59 || ss > 59) return null;
+  const ms = frac ? Math.round(Number('0.' + frac) * 1000) : 0;
+  return (hh * 3600 + mm * 60 + ss) * 1000 + ms;
+}
+
+// 解析导入框文本为标准行：逐行容错，失败行跳过并记入 errors（带行号）
+function parseStandardText(text) {
+  const lines = String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  const errors = [];
+  let groupId = 0;
+  let groupHasMain = false;
+
+  lines.forEach((raw, idx) => {
+    const lineNo = idx + 1;
+    const line = raw.trim();
+    if (!line) {
+      if (out.length) groupId += 1;
+      groupHasMain = false;
+      return;
+    }
+
+    const match = line.match(IMPORT_LINE_RE);
+    if (!match) {
+      errors.push({
+        line: lineNo,
+        message: '无法识别该行，需形如：主音轨 [00:00:00.00] 文本 [00:00:03.00]（结束时间可选） / 副音轨 [00:00:01.00] 文本 [00:00:04.00]',
+      });
+      return;
+    }
+
+    const roleLabel = match[1];
+    const startMs = parseImportTime(match[2], match[3], match[4], match[5]);
+    const rest = match[6] || '';
+    if (startMs === null) {
+      errors.push({ line: lineNo, message: '起始时间格式非法' });
+      return;
+    }
+
+    if (roleLabel === '主音轨') {
+      let endMs = null;
+      let content = rest.trim();
+      const mainTrail = rest.trim().match(IMPORT_TRAIL_ANY_RE);
+      if (mainTrail) {
+        endMs = parseClockMs(mainTrail[2]);
+        content = (mainTrail[1] || '').trim();
+        if (endMs === null) {
+          errors.push({ line: lineNo, message: '结束时间格式非法' });
+          return;
+        }
+        if (endMs <= startMs) {
+          errors.push({ line: lineNo, message: '主音轨结束时间必须大于起始时间' });
+          return;
+        }
+      }
+      if (!content) {
+        errors.push({ line: lineNo, message: '缺少歌词文本' });
+        return;
+      }
+      if (groupHasMain) {
+        groupId += 1;
+        groupHasMain = false;
+      }
+      out.push({ id: makeId(), group: groupId, role: 'main', startMs, endMs, text: content, startText: formatClockMs(startMs), endText: endMs != null ? formatClockMs(endMs) : '' });
+      groupHasMain = true;
+      return;
+    }
+
+    const trail = rest.trim().match(IMPORT_TRAIL_ANY_RE);
+    if (!trail) {
+      errors.push({ line: lineNo, message: '副音轨必须提供结束时间' });
+      return;
+    }
+    const subEndMs = parseClockMs(trail[2]);
+    const subContent = (trail[1] || '').trim();
+    if (subEndMs === null) {
+      errors.push({ line: lineNo, message: '结束时间格式非法' });
+      return;
+    }
+    if (!subContent) {
+      errors.push({ line: lineNo, message: '缺少歌词文本' });
+      return;
+    }
+    if (subEndMs <= startMs) {
+      errors.push({ line: lineNo, message: '副音轨结束时间必须大于起始时间' });
+      return;
+    }
+    out.push({ id: makeId(), group: groupId, role: 'sub', startMs, endMs: subEndMs, text: subContent, startText: formatClockMs(startMs), endText: formatClockMs(subEndMs) });
+  });
+
+  if (!errors.length && out.length === 0) {
+    errors.push({ line: 0, message: '没有可导入的歌词行' });
+  }
+  return { rows: out, errors };
+}
+
+function setImportHint(msg) {
+  if (els.importHint) els.importHint.textContent = msg || '';
+}
+
+// 点「导入」：解析导入框文本 → 追加为新的独立组块（不 regroup，避免影响已有的手工拆组）→ 刷新列表
+function importFromText() {
+  const raw = els.importText ? els.importText.value : '';
+  if (!String(raw || '').trim()) {
+    setImportHint('导入框为空，请先粘贴标准格式歌词');
+    showErrors([]);
+    return;
+  }
+  const parsed = parseStandardText(raw);
+  if (parsed.errors.length) {
+    showErrors(parsed.errors.map((e) => (e.line ? `第 ${e.line} 行：${e.message}` : e.message)));
+    setImportHint('');
+    return;
+  }
+  if (!parsed.rows.length) {
+    setImportHint('没有可导入的歌词行');
+    showErrors([]);
+    return;
+  }
+  const base = maxGroupOf(rows) + 1;
+  rows = rows.concat(parsed.rows.map((r) => Object.assign({}, r, { group: base + r.group })));
+  renderList();
+  showErrors([]);
+  setImportHint(`已导入 ${parsed.rows.length} 行，共 ${rows.length} 行`);
+  if (els.importText) {
+    els.importText.value = '';
+    els.importText.focus();
+  }
+}
+
 /* ---------------- 提交 ---------------- */
 
 // 保存前校验：把时间输入框文本按现有解析规则还原为 ms，并校验格式与起止逻辑
@@ -552,10 +697,13 @@ function loadData(data) {
   rows = unitsToRows(data.units || []);
   showErrors([]);
   showSwapHint('');
+  setImportHint('');
+  if (els.importText) els.importText.value = '';
   renderList();
 }
 
 els.btnAdd.addEventListener('click', showAddModal);
+els.btnImport.addEventListener('click', importFromText);
 els.btnAddCancel.addEventListener('click', hideAddModal);
 els.btnAddConfirm.addEventListener('click', addRowFromModal);
 els.addText.addEventListener('paste', onAddTextPaste);

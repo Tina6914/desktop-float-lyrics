@@ -20,12 +20,25 @@
 
       <div class="col-head">修改歌词文本 / 删除条目 · 行内 ⇄ 只切换主副音轨标记（不影响其他行） · 点击下方「新增」添加歌词</div>
 
-      <div class="edit-list" id="editList"></div>
+<div class="edit-list" id="editList"></div>
       <div class="swap-hint" id="swapHint"></div>
+
+      <!-- v1.8.0：导入 / 修正片段（与识别预览窗右栏同形态，粘贴标准格式后点「导入」追加进上方列表） -->
+      <div class="import-block">
+        <div class="import-head">
+          <span class="import-title">导入 / 修正片段</span>
+          <span class="import-sub">支持 Ctrl+V 粘贴</span>
+        </div>
+        <textarea class="import-text" id="importText" spellcheck="false"
+          placeholder="粘贴标准格式歌词片段，点「导入」追加到上方列表：&#10;主音轨 [00:00:01.00] 歌词文本 [00:00:03.00]（结束时间可选）&#10;副音轨 [00:00:02.00] 和声文本 [00:00:05.00]&#10;（空行分组）"></textarea>
+        <div class="import-hint" id="importHint"></div>
+      </div>
+
       <div class="errors" id="editErrors"></div>
 
       <div class="actions">
         <button class="btn ghost" id="btnAdd" type="button">新增</button>
+        <button class="btn ghost" id="btnImport" type="button">导入</button>
         <div class="spacer"></div>
         <button class="btn ghost" id="btnCancel" type="button">取消</button>
         <button class="btn primary" id="btnConfirm" type="button">确认</button>
