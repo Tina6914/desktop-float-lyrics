@@ -137,18 +137,23 @@ function renderSourceMeta(res) {
   // v1.5.8 纠偏（r92）：用户侧只有一条网络更新链路，这里只展示来源，不提供修改入口。
   // sourceFrom==='debug' 仅出现在开发者用环境变量注入时，此时如实标出调试来源。
   const isDebug = res.sourceFrom === 'debug';
+  // v1.8.4：清单来自国内镜像时如实标出，排障时一眼看出这次走的是哪条路
+  const srcName = String(res.sourceName || '');
+  const isMirror = !isDebug && !!srcName && srcName !== 'official';
   const shown = isDebug
     ? res.sourceKind === 'remote'
       ? res.sourceUrl || ''
       : res.sourceDir || ''
-    : res.sourceUrl || '官方服务器（GitHub Releases）';
+    : isMirror
+      ? (res.sourceLabel || '国内镜像 ' + srcName) + '：' + (res.sourceUrl || '')
+      : res.sourceUrl || '官方服务器（GitHub Releases）';
   if (shown) {
     els.sourcePath.textContent = shown;
     els.sourcePath.title = shown;
   }
   if (els.sourceBadge) {
     els.sourceBadge.hidden = false;
-    els.sourceBadge.textContent = isDebug ? '开发者调试源' : '官方服务器';
+    els.sourceBadge.textContent = isDebug ? '开发者调试源' : isMirror ? '国内镜像' : '官方服务器';
   }
 }
 

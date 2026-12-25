@@ -31,6 +31,8 @@ const http = require('node:http');
 const { URL } = require('node:url');
 // v1.5.8：内置官方更新源（固定网络源）、远程地址与调试目录判定统一取自 settings 模块，避免两处硬分叉
 const { DEFAULT_UPDATE_SOURCE_URL, isRemoteSource, looksLikeLocalPath } = require('./settings');
+// v1.8.4：国内镜像源——清单竞速、资产（增量包与全量安装包）按镜像优先的候选列表回退
+const updateSources = require('./update-sources');
 
 // v1.8.1：增量解包失败重试 1 次——瞬时文件占用、杀软实时扫描这类一次性原因，重解即可；
 // 两次都失败才回退全量，并把最后一次的 code/errno 写进 dfl-delta.log。
@@ -106,6 +108,9 @@ const MANIFEST_MAX_BYTES = 1024 * 1024;
 const MANIFEST_MAX_RETRIES = 2;
 const MANIFEST_RETRY_DELAY_MS = 1200;
 const MANIFEST_RETRYABLE_REASONS = ['remote-timeout', 'remote-dns', 'remote-refused', 'remote-aborted', 'remote-network'];
+// v1.8.4：国内镜像单次超时。gh-proxy 类前缀代理实测 2–6 秒返回 1.8 KB 清单，8 秒足够；
+// 官方仍保留 25 秒（慢网首包慢），两者竞速，先拿到合法清单的源胜出。
+const MIRROR_TIMEOUT_MS = 8000;
 // v1.5.8：停滞超时与总超时沿用 v1.5.7 取值，一字未动（用户明确要求保留）
 const DOWNLOAD_STALL_MS = 20000;
 // v1.6.1：慢网不失败。总时长不再按固定 30 分钟硬砍——78 MB 在 21 KB/s 下需 62 分钟，
@@ -897,7 +902,9 @@ class Updater {
   }
 
   /** 从远程地址拉取并校验 version.json；任何网络与格式问题都归一为可定位的失败结果（不抛出） */
-  readManifestRemote(manifestUrl) {
+  readManifestRemote(manifestUrl, options) {
+    const opts = options || {};
+    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : MANIFEST_TIMEOUT_MS;
     const url = String(manifestUrl || '').trim();
     if (!isHttpUrl(url)) {
       return Promise.resolve({ ok: false, reason: 'no-source-url', message: '更新源地址不是合法的 http/https 地址' });
@@ -905,7 +912,7 @@ class Updater {
     // v1.5.8 修订（用户 17:51 截图）：GitHub 直连存在抖动，原先清单请求一次失败就终止整个检查。
     // 现对「连接层」失败自动重试至多 MANIFEST_MAX_RETRIES 次；HTTP 状态码 / JSON 解析 / 字段缺失 /
     // 体积超限一律不重试（重试没有意义，只会拖慢报错）。
-    const fetchWithRetry = (attemptLeft) => this.fetchText(url).catch((err) => {
+    const fetchWithRetry = (attemptLeft) => this.fetchText(url, { timeoutMs }).catch((err) => {
       const cls = classifyFetchError(err);
       if (attemptLeft <= 0 || MANIFEST_RETRYABLE_REASONS.indexOf(cls.reason) < 0) throw err;
       return delay(MANIFEST_RETRY_DELAY_MS).then(() => fetchWithRetry(attemptLeft - 1));
@@ -939,40 +946,150 @@ class Updater {
       });
   }
 
-  /** 检查远程更新源（只读，不下载） */
-  checkRemote(manifestUrl) {
+  /**
+   * v1.8.4：多源清单——官方与首个国内镜像同时开跑，先拿到合法清单的源胜出；
+   * 两个都失败再按顺序试其余镜像。每个目标的失败只影响它自己。
+   */
+  readManifestAny(targets) {
+    const list = (Array.isArray(targets) ? targets : []).filter((t) => t && isHttpUrl(t.url));
+    if (!list.length) {
+      return Promise.resolve({ ok: false, reason: 'no-source-url', message: '没有可用的更新源地址' });
+    }
+    const tried = [];
+    const attempt = (t) => {
+      const t0 = Date.now();
+      return this.readManifestRemote(t.url, { timeoutMs: t.timeoutMs }).then((res) => {
+        tried.push({ name: t.name, ms: Date.now() - t0, ok: !!(res && res.ok), reason: (res && res.reason) || '' });
+        return res;
+      });
+    };
+    const decorate = (res, t) =>
+      Object.assign({}, res, {
+        url: (res && res.url) || t.url,
+        sourceName: t.name,
+        sourceLabel: t.label || updateSources.sourceLabel(t.name),
+        sourceUrl: t.url,
+        tried: tried.slice(),
+      });
+    const first = list.slice(0, 2);
+    const rest = list.slice(2);
+    const race = new Promise((resolve) => {
+      let pending = first.length;
+      let settled = false;
+      first.forEach((t) => {
+        attempt(t).then((res) => {
+          if (res && res.ok && !settled) {
+            settled = true;
+            resolve({ res, t });
+            return;
+          }
+          pending -= 1;
+          if (pending === 0 && !settled) {
+            settled = true;
+            resolve(null);
+          }
+        });
+      });
+    });
+    return race.then((win) => {
+      if (win) return decorate(win.res, win.t);
+      let chain = Promise.resolve(null);
+      rest.forEach((t) => {
+        chain = chain.then((found) => {
+          if (found) return found;
+          return attempt(t).then((res) => (res && res.ok ? { res, t } : null));
+        });
+      });
+      return chain.then((found) => {
+        if (found) return decorate(found.res, found.t);
+        const failed = tried.filter((x) => !x.ok);
+        const last = failed.length ? failed[failed.length - 1] : {};
+        const names = tried
+          .map((x) => updateSources.sourceLabel(x.name) + (x.ok ? '(成功)' : '(' + (x.reason || '失败') + ')'))
+          .join('、');
+        return {
+          ok: false,
+          reason: last.reason || 'remote-timeout',
+          message: '所有更新源都不可用：' + names,
+          tried: tried.slice(),
+        };
+      });
+    });
+  }
+
+  /** 清单结果 → 检查信息（保留 v1.5.8–v1.6.6 全部字段，另标来源） */
+  _manifestInfo(res, manifestUrl, extra) {
     const currentVersion = this.getCurrentVersion();
     const mode = this.getMode();
-    const base = { currentVersion, mode, sourceKind: 'remote', sourceUrl: manifestUrl };
-    return this.readManifestRemote(manifestUrl).then((res) => {
-      if (!res.ok) return Object.assign({ ok: false }, base, { reason: res.reason, message: res.message });
-      const manifest = res.manifest;
-      // v1.6.1：留一份最近清单，供界面【复制下载链接】取当前版本的下载地址
-      this.lastManifest = manifest;
-      const latestVersion = String(manifest.version).trim();
-      const cmp = compareVersions(latestVersion, currentVersion);
-      const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
-      const info = Object.assign({ ok: true, hasUpdate }, base, {
-        latestVersion,
-        summary: pickSummary(manifest),
-        changelog: String(manifest.changelog || ''),
-        setupPath: String(manifest.setupPath || ''),
-        fileSize: Number(manifest.fileSize),
-        sha256: String(manifest.sha256 || ''),
-        // v1.6.6：界面据此提示「本次可增量」（旧清单没有这些字段，一律按全量展示）
-        packSize: Number(manifest.packSize) || 0,
-        packPath: String(manifest.packPath || ''),
-        fullOnly: manifest.fullOnly === true,
-        runtimeBase: String(manifest.runtimeBase || ''),
-        manifest,
+    const ex = extra || {};
+    const base = {
+      currentVersion,
+      mode,
+      // 注意：镜像与官方同为远程源，sourceKind 必须是 'remote'——main.js 据此决定是否走增量
+      sourceKind: 'remote',
+      sourceUrl: manifestUrl,
+      sourceName: ex.sourceName || 'official',
+      sourceLabel: ex.sourceLabel || updateSources.OFFICIAL_LABEL,
+      triedSources: ex.triedSources || [],
+    };
+    if (!res || !res.ok) {
+      return Object.assign({ ok: false }, base, {
+        reason: (res && res.reason) || 'remote-network',
+        message: (res && res.message) || '无法从更新源获取版本信息',
       });
-      if (mode === 'portable') {
-        info.portablePath = manifest.portablePath ? String(manifest.portablePath) : '';
-        info.portableSize = manifest.portableSize != null ? Number(manifest.portableSize) : null;
-        info.portableSha256 = manifest.portableSha256 ? String(manifest.portableSha256) : '';
-      }
-      return info;
+    }
+    const manifest = res.manifest;
+    // v1.6.1：留一份最近清单，供界面【复制下载链接】取当前版本的下载地址
+    this.lastManifest = manifest;
+    const latestVersion = String(manifest.version).trim();
+    const cmp = compareVersions(latestVersion, currentVersion);
+    const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
+    const info = Object.assign({ ok: true, hasUpdate }, base, {
+      latestVersion,
+      summary: pickSummary(manifest),
+      changelog: String(manifest.changelog || ''),
+      setupPath: String(manifest.setupPath || ''),
+      fileSize: Number(manifest.fileSize),
+      sha256: String(manifest.sha256 || ''),
+      // v1.6.6：界面据此提示「本次可增量」（旧清单没有这些字段，一律按全量展示）
+      packSize: Number(manifest.packSize) || 0,
+      packPath: String(manifest.packPath || ''),
+      fullOnly: manifest.fullOnly === true,
+      runtimeBase: String(manifest.runtimeBase || ''),
+      manifest,
     });
+    if (mode === 'portable') {
+      info.portablePath = manifest.portablePath ? String(manifest.portablePath) : '';
+      info.portableSize = manifest.portableSize != null ? Number(manifest.portableSize) : null;
+      info.portableSha256 = manifest.portableSha256 ? String(manifest.portableSha256) : '';
+    }
+    return info;
+  }
+
+  /** 检查远程更新源（只读，不下载） */
+  checkRemote(manifestUrl) {
+    return this.readManifestRemote(manifestUrl).then((res) => this._manifestInfo(res, manifestUrl, {}));
+  }
+
+  /**
+   * v1.8.4：内置官方源的真实用户路径——官方与国内镜像竞速，失败按序回退。
+   * 开发者调试通道（UPDATE_SOURCE_URL）仍走单源，保证用例与排障可控。
+   */
+  checkRemoteAny(officialUrl, from) {
+    // 只有「内置默认源」才启用多源；开发者注入源与其它来源保持单源，行为与改造前完全一致
+    if (from !== 'default') return this.checkRemote(officialUrl);
+    const targets = updateSources.buildManifestTargets(officialUrl, {
+      officialTimeoutMs: MANIFEST_TIMEOUT_MS,
+      mirrorTimeoutMs: MIRROR_TIMEOUT_MS,
+    });
+    if (targets.length <= 1) return this.checkRemote(officialUrl);
+    return this.readManifestAny(targets).then((res) =>
+      this._manifestInfo(res, (res && res.url) || officialUrl, {
+        sourceName: (res && res.sourceName) || 'official',
+        sourceLabel: (res && res.sourceLabel) || updateSources.OFFICIAL_LABEL,
+        triedSources: (res && res.tried) || [],
+      })
+    );
   }
 
   /**
@@ -981,7 +1098,7 @@ class Updater {
    */
   checkAuto() {
     const src = this.resolveSource();
-    if (src.kind === 'remote') return this.checkRemote(src.url);
+    if (src.kind === 'remote') return this.checkRemoteAny(src.url, src.from);
     return Promise.resolve(this.check(src.dir));
   }
 
@@ -1222,6 +1339,78 @@ class Updater {
   }
 
   /**
+   * v1.8.4：按候选源依次下载（镜像优先、官方兜底）。
+   * 一个源失败（网络类 / HTTP 类）就换下一个，残件与 `.part.json` 保留，换源后从已落盘字节续传；
+   * 用户取消与磁盘类错误（ENOSPC / EACCES / EPERM / EBUSY）不换源——换源也解决不了。
+   */
+  _downloadFromCandidates(candidates, kind, fileName, expectedSize, onProgress, opts) {
+    const o = opts || {};
+    const list = (Array.isArray(candidates) ? candidates : []).filter((c) => c && isHttpUrl(c.url));
+    if (!list.length) {
+      return Promise.resolve({ ok: false, reason: 'missing-url', message: '更新清单未提供可下载的安装包地址' });
+    }
+    const tried = [];
+    const runAt = (index, resumeFrom) => {
+      const cand = list[index];
+      const t0 = Date.now();
+      return this.downloadPackage(cand.url, kind, fileName, expectedSize, onProgress, {
+        maxRetries: o.maxRetries,
+        stallMs: o.stallMs,
+        totalTimeoutMs: o.totalTimeoutMs,
+        abortBox: o.abortBox,
+        resumeFrom,
+        version: o.version,
+      }).then((r) => {
+        const code = r && r.ok ? 'ok' : String((r && r.err && r.err.code) || 'network');
+        tried.push({ name: cand.name, code, ms: Date.now() - t0 });
+        if (r && r.ok) {
+          return Object.assign({}, r, {
+            sourceName: cand.name,
+            sourceLabel: cand.label || updateSources.sourceLabel(cand.name),
+            url: cand.url,
+            triedSources: tried.slice(),
+          });
+        }
+        const fatal = code === 'aborted' || /^(ENOSPC|EACCES|EPERM|EBUSY)$/.test(code);
+        if (fatal || index + 1 >= list.length) {
+          // v1.8.4：把所有尝试过的源与各自的失败码带上，界面与日志能直接看出卡在哪条路
+          const triedTxt =
+            tried.length > 1
+              ? '（已尝试：' + tried.map((x) => updateSources.sourceLabel(x.name) + '：' + x.code).join('、') + '）'
+              : '';
+          return Object.assign({}, r, {
+            sourceName: cand.name,
+            url: cand.url,
+            triedSources: tried.slice(),
+            message: String((r && r.message) || '下载安装包失败') + triedTxt,
+          });
+        }
+        // 换下一个源：以当前残件字节为新起点（各源内容一致，最终仍由 SHA-256 兜底）
+        let nextResume = 0;
+        try {
+          nextResume = typeof o.resumePoint === 'function' ? Number(o.resumePoint()) || 0 : 0;
+        } catch (_) {
+          nextResume = 0;
+        }
+        return delay(300).then(() => runAt(index + 1, nextResume));
+      });
+    };
+    return runAt(0, Number(o.resumeFrom) > 0 ? Number(o.resumeFrom) : 0);
+  }
+
+  /** v1.8.4：按候选源依次拉文本（镜像优先），第一个成功即用；全失败抛最后一个错误 */
+  fetchTextAny(candidates) {
+    const list = (Array.isArray(candidates) ? candidates : []).filter((c) => c && isHttpUrl(c.url));
+    if (!list.length) return Promise.reject(makeError('missing-url', '没有可用的更新源地址'));
+    const runAt = (index) =>
+      this.fetchText(list[index].url, { timeoutMs: MIRROR_TIMEOUT_MS }).catch((err) => {
+        if (index + 1 >= list.length) throw err;
+        return runAt(index + 1);
+      });
+    return runAt(0);
+  }
+
+  /**
    * 从远程地址下载安装包到系统临时目录并复算大小 + SHA-256（v1.5.8 时序：本方法只负责下载阶段）。
    * 失败（地址不可用 / 停滞 / 大小或哈希不一致 / 空间不足）一律返回失败结果并保留临时件，
    * 调用方据此给出细分文案与【重试】入口；任何情况下都不在此处替换正在使用的程序文件。
@@ -1239,6 +1428,8 @@ class Updater {
     if (!url) {
       return Promise.resolve({ ok: false, reason: 'missing-url', message: '更新清单未提供可下载的安装包地址' });
     }
+    // v1.8.4：候选源（国内镜像优先、官方兜底）——完整安装包同样走镜像
+    const candidates = updateSources.assetCandidates(url);
 
     let fileName = 'dfl-' + kind;
     try {
@@ -1265,16 +1456,17 @@ class Updater {
             /* ignore */
           }
         }
-        return { version, resumeFrom };
+        return { version, resumeFrom, stablePath };
       })
       .then((ctx) =>
-        this.downloadPackage(url, kind, fileName, expectedSize, onProgress, {
+        this._downloadFromCandidates(candidates, kind, fileName, expectedSize, onProgress, {
           maxRetries: o.maxRetries,
           stallMs: o.stallMs,
           totalTimeoutMs: o.totalTimeoutMs,
           abortBox: o.abortBox,
           resumeFrom: ctx.resumeFrom,
           version: ctx.version,
+          resumePoint: () => this.readResumePoint(ctx.stablePath, ctx.version, expectedSize),
         })
       )
       .then((r) => {
@@ -1289,6 +1481,8 @@ class Updater {
             reason: code,
             message: describeDownloadFailure(code, r.err, expectedSize, attempts),
             attempts,
+            sourceName: r.sourceName || '',
+            triedSources: r.triedSources || [],
             // v1.6.1：回传已落盘字节，界面据此说明「重试将从断点继续」
             loadedBytes: Number(r.err && r.err.bytes) || 0,
             // 校验失败不静默删除：把保留件路径回给调用方与界面
@@ -1359,6 +1553,7 @@ class Updater {
       pack: packName,
       size: packSize,
       sha: packSha.slice(0, 12),
+      source: (updateSources.mirrorOf(manifestUrl) || { name: 'official' }).name,
       installDir,
       electron: String((process.versions && process.versions.electron) || ''),
       tempRoot: this.tempRoot,
@@ -1378,6 +1573,9 @@ class Updater {
     const packUrl = resolvePackageUrl(manifestUrl, String(manifest.packDownloadUrl || packName));
     const metaUrl = resolvePackageUrl(manifestUrl, 'pack-' + version + '.json');
     if (!packUrl || !metaUrl) return Promise.resolve(fallback('missing-url', '增量包地址无效'));
+    // v1.8.4：增量包同样走「国内镜像优先、官方兜底」的候选列表（用户要求两个包都用镜像源）
+    const packCandidates = updateSources.assetCandidates(packUrl);
+    const metaCandidates = updateSources.assetCandidates(metaUrl);
 
     const patch = require('./patch');
     const zip = require('./zip');
@@ -1386,7 +1584,7 @@ class Updater {
     this._ensureDir(this.tempRoot);
 
     // 1) 拉字节级清单（几 KB）
-    return this.fetchText(metaUrl)
+    return this.fetchTextAny(metaCandidates)
       .then((raw) => {
         let pack = null;
         try {
@@ -1414,7 +1612,7 @@ class Updater {
         });
 
         // 2) 下载小包（大小由 downloadFile 卡死，SHA-256 在这里比对）
-        return this.downloadPackage(packUrl, 'pack', packName, packSize, onProgress, {
+        return this._downloadFromCandidates(packCandidates, 'pack', packName, packSize, onProgress, {
           abortBox: o.abortBox,
           maxRetries: o.maxRetries,
           version,
@@ -1430,7 +1628,12 @@ class Updater {
           if (actual.toLowerCase() !== packSha.toLowerCase()) {
             return fallback('pack-hash-mismatch', '增量包 SHA-256 校验不符');
           }
-          logger.write('pack-ok', { bytes: packSize, attempts: (r.attempt || 0) + 1, ms: Date.now() - startedAt });
+          logger.write('pack-ok', {
+            bytes: packSize,
+            attempts: (r.attempt || 0) + 1,
+            source: (r && r.sourceName) || '',
+            ms: Date.now() - startedAt,
+          });
           // v1.8.1：包已完整落盘，断点 sidecar 不再有用（1.8.0 现场就残留过 124 B 的 .part.json）
           this.safeRemove(r.destPath + '.part.json');
 

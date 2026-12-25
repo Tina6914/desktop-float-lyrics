@@ -468,7 +468,8 @@ function leftovers(dir) {
   // v1.5.8：落盘路径构造移到了 downloadPackage，取证范围覆盖 downloadPackage + stageRemote 两段
   // v1.6.6：切片终点收紧到 stageDelta 定义之前——增量分支本来就要「读」安装目录做扫描比对，
   // 把它算进「远程下载片段」会造成假红；写安装目录的约束由下面新增的专门断言把关。
-  const remoteSection = upSrc.slice(upSrc.indexOf('downloadPackage(url, kind'), upSrc.indexOf('stageDelta(manifest'));
+  // v1.8.4：下载入口改由 _downloadFromCandidates 承担（镜像优先、官方兜底），切片起点随之前移
+  const remoteSection = upSrc.slice(upSrc.indexOf('_downloadFromCandidates(candidates, kind'), upSrc.indexOf('stageDelta(manifest'));
   t('E 远程下载目标只在系统临时目录内', remoteSection.indexOf('path.join(this.tempRoot') >= 0 && remoteSection.indexOf('execPath') < 0, remoteSection.slice(0, 60));
   t('E 远程流程不涉及安装目录与程序文件（只写临时件）', remoteSection.indexOf('installDir') < 0 && remoteSection.indexOf('exeName') < 0 && upSrc.indexOf('fs.copyFileSync') >= 0);
   // v1.6.6：增量分支允许读安装目录（扫描求差），但所有写盘必须落在临时目录 / 计划文件；
@@ -486,7 +487,7 @@ function leftovers(dir) {
     'E 保留件清理函数存在且开始下载前调用',
     upSrc.indexOf('pruneKeptPackages(keepPath)') >= 0 &&
       upSrc.indexOf('this.pruneKeptPackages(stablePath);') >= 0 &&
-      upSrc.indexOf('this.pruneKeptPackages(stablePath);') < upSrc.indexOf('this.downloadPackage(')
+      upSrc.indexOf('this.pruneKeptPackages(stablePath);') < upSrc.indexOf('this._downloadFromCandidates(')
   );
   t('E 三类失败文案齐备', upSrc.indexOf('网络停滞中断') >= 0 && upSrc.indexOf('文件大小校验不匹配') >= 0 && upSrc.indexOf('哈希校验失败') >= 0);
   t('E 清单校验沿用同一套必填字段', upSrc.indexOf('for (const key of REQUIRED_FIELDS)') >= 0);
