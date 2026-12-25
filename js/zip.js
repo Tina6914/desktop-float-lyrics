@@ -15,7 +15,9 @@
  * - 解包时拒绝 `..`、盘符与绝对路径条目，防路径穿越。
  */
 
-const fs = require('node:fs');
+// v1.8.3：解包要往 staging 写 `resources/app.asar`，被打过 asar 补丁的 fs 会抛 `Invalid package`；
+// 统一走 fsx（Electron 下取 original-fs，纯 node 下回退 node:fs）。
+const { fs } = require('./fsx');
 const path = require('node:path');
 const zlib = require('node:zlib');
 

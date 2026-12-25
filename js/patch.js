@@ -16,7 +16,9 @@
  *   也不做一次大面积误删。
  */
 
-const fs = require('node:fs');
+// v1.8.3：要哈希 / 遍历 / stat 安装目录里的 `resources/app.asar`，
+// 被打过 asar 补丁的 fs 会把它当 asar 包处理并抛 `Invalid package`；统一走 fsx。
+const { fs } = require('./fsx');
 const path = require('node:path');
 const crypto = require('node:crypto');
 

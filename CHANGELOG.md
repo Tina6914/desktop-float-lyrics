@@ -1,3 +1,16 @@
+## v1.8.3
+
+### 🔧 修复：增量更新每次都退回完整安装包（Electron asar 补丁拦截 `.asar` 写入）
+
+- **真因**：1.8.1 作接收端那一跳留下的 `dfl-delta.log` 给出决定性文本 —— `extract-failed attempt="1" msg="Invalid package C:\...\dfl-pack-1.8.2\resources\app.asar"`，`code`/`errno`/`syscall` 全空。这不是系统错误，而是 **Electron 主进程的 fs 被 asar 补丁接管**：任何以 `.asar` 结尾的路径都被当 asar 包处理，增量更新解包的第一步正好要写 `resources/app.asar`，于是被判「不是合法 asar 包」直接抛错，一个文件都没写成，程序只能改下完整安装包。1.7.0→1.8.0、1.8.0→1.8.1、1.8.1→1.8.2 三跳倒在同一处，完全同构。两个 Electron 主进程探针实测：普通 `fs` 对该路径读写/拷贝全部 `Invalid package`，同一路径加个 `.bin` 后缀即正常；`process.noAsar = true` 或 `original-fs` 均恢复正常。
+- **改法**：新增 `js/fsx.js` —— Electron 下取 `original-fs`（未打补丁的原生实现），纯 node（单元测试、发布脚本）自动回退 `node:fs`，行为与改动前一致。增量链路里所有触碰 `.asar` 的读写统一走它：`js/zip.js` 解包写 staging、`js/patch.js` 算哈希 / 遍历 / 扫描安装目录 / 校验解包结果。`dfl-delta.log` 的 `manifest-ok` 增记 `fsMode`（`original-fs` / `node-fs`），下一跳若再出问题一眼可见走的是哪套接口。
+- **不改的部分**：业务代码、更新流程顺序、安装助手的搬文件逻辑（`commitDelta` 由独立 PowerShell 进程执行，本来没有 asar 补丁）。不采用全局 `process.noAsar = true` —— 那是进程级开关，增量阶段（读 44 MB `app.asar` 分块哈希 + 扫描数百文件）持续较久，期间应用其它代码动态 require 会因 asar 支持被关掉而失败。
+- **前三轮排查为何跑偏**：离线复现脚本都跑在纯 node 下，天然没有 asar 补丁，永远复现不出真机失败；本版把「增量端到端必须跑在 Electron 主进程内」定为验收口径。
+- **发布前验证**：新增 `scripts/verify-asar-183.js`（Electron 主进程内）10/0 —— 断言本进程 fsx 取到 `original-fs`、反证普通 `node:fs` 仍抛 `Invalid package`、`extractTo` 写出 `resources/app.asar` 且字节一致、`readdir` 把它当普通文件、`verifyStaging` 通过并能报出篡改、`scanInstallDir` 得到正确 size/sha256 且不展开成目录。
+- **真实产物演练**：以 `dist/win-unpacked-1.8.2` 作安装目录、真实 1.8.3 产物（546,496 B 增量包）在 Electron 内跑完整 `stageDelta` —— `mode:'delta'`、`fsMode=original-fs`、`extract-ok files="8"`、`verify ok="true"`、`scan ok="true"`、只写 `resources/app.asar`（483,784 B）、7 文件不变、0 删除、exe 补丁 1 段、日志八阶段 9 行、345 ms、无 `.part.json` 残留。
+- **回归**：`verify-delta-181` 32/0、`patch-diff/dir/rollback` 全 OK、`verify-update` 30/0、`update-158` 151/0/1、`160` 34/0、`161` 32/0、`165` 32/0、`update-15` 116/0、`update-ui-15` bad 33/0 · trunc 33/0 · latest 25/0、`cache-flow` 36/0/1、`ui-113` 10/0、`ui-180` 16/0、`role-15` 145/0、`layout` 13/0、`node --check` 全通过。
+- **测试脚本一处适配（非产品代码）**：`verify-update-158` 的改动白名单补 `js/fsx.js`（它同属更新链路模块）。
+
 ## v1.8.2
 
 ### 🧪 验证版：让 1.8.1 当接收端，把增量失败的真实错误取回来

@@ -21,6 +21,8 @@
  */
 
 const fs = require('node:fs');
+// v1.8.3：只用来读 isOriginal，给增量日志标出当前用的是 original-fs 还是被打补丁的 node:fs
+const fsx = require('./fsx');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
@@ -1407,6 +1409,8 @@ class Updater {
           files: pack.files.length,
           fullOnly: pack.fullOnly === true,
           runtimeBase: String(pack.runtimeBase || ''),
+          // v1.8.3：解包/校验用的文件系统实现，排障时一眼区分「是否已用 original-fs」
+          fsMode: fsx.isOriginal ? 'original-fs' : 'node-fs',
         });
 
         // 2) 下载小包（大小由 downloadFile 卡死，SHA-256 在这里比对）
