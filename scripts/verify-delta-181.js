@@ -225,7 +225,7 @@ function groupC() {
   ok('T29 main.js 回退文案带具体原因', main.indexOf('增量更新不可用（') >= 0);
   ok('T30 renderer 使用 status.message 显示原因', /setStatus\(status\.message \|\| '增量更新不可用/.test(rnd));
   ok('T31 updater 三次 require delta-diag', (upd.match(/require\('\.\/delta-diag'\)/g) || []).length >= 1);
-  ok('T32 package.json 版本 1.8.1', pkg.version === '1.8.1', pkg.version);
+  ok('T32 package.json 版本为 1.8.x（≥1.8.1，空版本升级后仍适用）', /^1\.8\.[1-9]\d*$/.test(pkg.version), pkg.version);
 }
 
 async function main() {
