@@ -66,6 +66,8 @@ let updateWindow = null;
 let updateTask = null;
 // v1.6.6：增量失败的版本记在这里——同版本后续重试直接走全量，省掉一次必然失败的增量请求
 let deltaBlockedVersion = '';
+// v1.8.5：只有「重试也不会变好」的确定性失败才在本会话禁用增量；网络/超时类下次重试仍试增量
+const DELTA_BLOCKING_REASONS = new Set(['pack-extract-failed', 'pack-hash-mismatch', 'pack-content-mismatch', 'runtime-changed', 'full-only']);
 // v1.4：设置窗口（关闭窗口行为）
 let settingsWindow = null;
 
@@ -826,9 +828,9 @@ async function runDownloadPhase(force) {
       if (delta && delta.ok && delta.mode === 'delta' && !delta.noop) {
         staged = delta;
       } else {
-        // 记下「这个版本别再试增量」：后续重试直接走全量，省掉一次必然失败的几百 KB 请求
-        deltaBlockedVersion = String(info.latestVersion || '');
         const reason = (delta && delta.reason) || 'delta-unavailable';
+        // v1.8.5：确定性失败才记「这个版本别再试增量」；网络/超时类不禁用，重试仍会尝试增量
+        if (DELTA_BLOCKING_REASONS.has(reason)) deltaBlockedVersion = String(info.latestVersion || '');
         sendUpdateStatus({
           stage: 'fallback-full',
           reason,
@@ -837,7 +839,7 @@ async function runDownloadPhase(force) {
         });
       }
     } catch (err) {
-      deltaBlockedVersion = String(info.latestVersion || '');
+      // v1.8.5：异常多为瞬时问题，不置禁用标记——下一次重试仍会尝试增量
       sendUpdateStatus({
         stage: 'fallback-full',
         reason: 'delta-error',
@@ -883,6 +885,9 @@ async function runDownloadPhase(force) {
       canRetry: true,
       keptPath: (staged && staged.keptPath) || '',
       attempts: (staged && staged.attempts) || 1,
+      // v1.8.5：把「卡在哪一段、已经下了多少」透出界面（此前丢弃，界面只能一律显示「下载不完整」）
+      phase: (staged && staged.phase) || (info.manifest ? 'download' : 'manifest'),
+      loadedBytes: Number(staged && staged.loadedBytes) || 0,
     };
     updateTask = Object.assign({}, updateTask, { state: 'failed', result: failed });
     sendUpdateStatus({
@@ -892,6 +897,8 @@ async function runDownloadPhase(force) {
       canRetry: true,
       keptPath: failed.keptPath,
       attempts: failed.attempts,
+      phase: failed.phase,
+      loadedBytes: failed.loadedBytes,
     });
     return failed;
   }
@@ -1545,12 +1552,18 @@ ipcMain.on('prompt:close', () => {
     if (!updater) return { ok: false, reason: 'not-ready', message: '更新服务未就绪' };
     // v1.5.8：回传「生效更新源」——含来源（自定义 / 旧目录配置 / 内置默认）与界面展示文本
     const src = updater.resolveSource();
+    // v1.8.5：把「本次实际生效的源名」透出界面——镜像生效时徽标才能如实显示（此前缺字段，走镜像仍标官方）
+    const lastInfo = (updateTask && updateTask.info) || null;
+    const srcName = (lastInfo && lastInfo.sourceName) || 'official';
+    const srcLabel = (lastInfo && lastInfo.sourceLabel) || '';
     return {
       ok: true,
       currentVersion: updater.getCurrentVersion(),
       mode: updater.getMode(),
       sourceKind: src.kind,
-      sourceUrl: src.kind === 'remote' ? src.url : '',
+      sourceName: srcName,
+      sourceLabel: srcLabel,
+      sourceUrl: (lastInfo && lastInfo.sourceUrl) || (src.kind === 'remote' ? src.url : ''),
       sourceDir: src.kind === 'local' ? src.dir : updater.resolveSourceDir(),
       sourceFrom: src.from,
       defaultSourceUrl: updater.getDefaultSourceUrl(),
@@ -1574,6 +1587,8 @@ ipcMain.on('prompt:close', () => {
   // v1.5.8：「立即更新」= 下载阶段（可后台跑、持续上报进度、不关闭主程序），
   // 三重校验通过后由 promptInstallCommit 弹窗确认，确认后才退出并拉起安装 / 替换脚本
   ipcMain.handle('update:apply', async () => {
+    // v1.8.5：用户主动重试即重新给增量一次机会（确定性失败会秒退，代价可忽略）
+    deltaBlockedVersion = '';
     const result = await runDownloadPhase(false);
     if (result && result.ok) return promptInstallCommit();
     return result;
@@ -1581,6 +1596,7 @@ ipcMain.on('prompt:close', () => {
 
   // v1.5.8：界面【重试】→ 重新开始下载阶段（旧保留件由 stageRemote 按「只留最近 1 件」清理）
   ipcMain.handle('update:retry', async () => {
+    deltaBlockedVersion = '';
     const result = await runDownloadPhase(true);
     if (result && result.ok) return promptInstallCommit();
     return result;

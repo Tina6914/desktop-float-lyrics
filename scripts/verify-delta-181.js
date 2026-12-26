@@ -22,10 +22,12 @@ const ROOT = path.resolve(__dirname, '..');
 const DIST = path.join(ROOT, 'dist');
 const WORK = path.join(os.tmpdir(), 'dfl-verify-181-' + Date.now());
 const INSTALL = path.join(DIST, 'win-unpacked-1.7.0');
+// v1.8.5：发布收尾已把 1.8.0 整组归档到 dist/archive-1.8.0/，用例输入随归档目录取（原 dist 根固定路径已失效）
+const ARC_180 = path.join(DIST, 'archive-1.8.0');
 const FILES = {
-  'version.json': path.join(DIST, 'version.json'),
-  'pack-1.8.0.json': path.join(DIST, 'pack-1.8.0.json'),
-  'files-1.8.0.zip': path.join(DIST, 'files-1.8.0.zip'),
+  'version.json': path.join(ARC_180, 'version.json'),
+  'pack-1.8.0.json': path.join(ARC_180, 'pack-1.8.0.json'),
+  'files-1.8.0.zip': path.join(ARC_180, 'files-1.8.0.zip'),
 };
 
 let pass = 0;

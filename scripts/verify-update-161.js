@@ -248,7 +248,11 @@ function runStage(updater, opts) {
   const bigSize = 78442426;
   const tt = resolveTotalTimeout(bigSize);
   t('T5 78.4 MB 的总时长为体积推算值（≥ 159 分钟）', tt >= 9575 * 1000, 'got=' + tt + 'ms=' + (tt / 60000).toFixed(1) + 'min');
-  t('T5 无体积信息时回落到 60 分钟下限', resolveTotalTimeout(0) === 60 * 60 * 1000);
+  // v1.8.5：取消「按 8 KB/s 折算」，任何体积统一 6 小时上限（低于 8 KB/s 不再必失败）
+  t(
+    'T5 总时长统一为 6 小时上限（不再按体积折算）',
+    resolveTotalTimeout(0) === 6 * 60 * 60 * 1000 && resolveTotalTimeout(bigSize) === 6 * 60 * 60 * 1000
+  );
   t('T5 推算速度常量为 8 KB/s', DOWNLOAD_MIN_BYTES_PER_SEC === 8 * 1024);
   t('T5 停滞超时未被放宽', DOWNLOAD_STALL_MS === 20000);
   t('T5 续传重试上限为 10 次', DOWNLOAD_RESUME_MAX_RETRIES === 10);

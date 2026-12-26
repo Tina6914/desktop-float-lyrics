@@ -119,6 +119,9 @@ const DOWNLOAD_STALL_MS = 20000;
 // 停滞 20 秒仍立即判定并重试——无数据才是真失败，慢不是。
 const DOWNLOAD_MIN_BYTES_PER_SEC = 8 * 1024;
 const DOWNLOAD_MIN_TOTAL_MS = 60 * 60 * 1000;
+// v1.8.5：取消「按 8 KB/s 折算」的隐性下限（低于 8 KB/s 必被判超时，与「慢可接受但不能失败」冲突），
+// 改为固定 6 小时上限 + 20 秒停滞判定：只要还有数据流动就继续，慢不是失败。
+const DOWNLOAD_MAX_TOTAL_MS = 6 * 60 * 60 * 1000;
 const DOWNLOAD_TOTAL_MS = 30 * 60 * 1000;
 const DOWNLOAD_SPACE_MARGIN = 64 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
@@ -157,10 +160,10 @@ function makeError(code, message) {
  * 下限 60 分钟；78,442,426 B 按 8 KB/s 推算约 163 分钟。
  */
 function resolveTotalTimeout(sizeBytes) {
-  const size = Number(sizeBytes) > 0 ? Number(sizeBytes) : 0;
-  if (!size) return DOWNLOAD_MIN_TOTAL_MS;
-  const bySpeed = Math.ceil((size / DOWNLOAD_MIN_BYTES_PER_SEC) * 1000);
-  return Math.max(DOWNLOAD_MIN_TOTAL_MS, bySpeed);
+  // v1.8.5：不再按体积折算（原实现在网速低于 8 KB/s 时必失败）。固定 6 小时上限；失败只看 20 秒停滞。
+  void sizeBytes;
+  void DOWNLOAD_MIN_BYTES_PER_SEC;
+  return DOWNLOAD_MAX_TOTAL_MS;
 }
 
 /** 是否为 http(s) 绝对地址 */
@@ -258,7 +261,7 @@ function classifyFetchError(err) {
 }
 
 /** 安装包临时件的命名前缀（用于保留件计数与清理） */
-const PACKAGE_PREFIXES = ['dfl-installer-', 'dfl-portable-'];
+const PACKAGE_PREFIXES = ['dfl-installer-', 'dfl-portable-', 'dfl-pack-files-'];
 
 /** 定时等待（重试用） */
 function delay(ms) {
@@ -971,8 +974,8 @@ class Updater {
         sourceUrl: t.url,
         tried: tried.slice(),
       });
-    const first = list.slice(0, 2);
-    const rest = list.slice(2);
+    const first = list.slice(0, 3);
+    const rest = list.slice(3);
     const race = new Promise((resolve) => {
       let pending = first.length;
       let settled = false;
@@ -1193,6 +1196,46 @@ class Updater {
   }
 
   /**
+   * v1.8.5：清理陈旧事务件——staging 壳（dfl-pack-<ver>/）与超过 7 天的断点 sidecar 及其残件。
+   * 现场实测 tempRoot 残留 3 个增量 zip、3 个 pack-*.json 与 1 个空 staging 壳（pruneKeptPackages 只认全量前缀）。
+   */
+  pruneStaleArtifacts() {
+    let names;
+    try {
+      names = fs.readdirSync(this.tempRoot);
+    } catch (_) {
+      return [];
+    }
+    const removed = [];
+    const STALE_MS = 7 * 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    for (const n of names) {
+      const p = path.join(this.tempRoot, n);
+      try {
+        const st = fs.statSync(p);
+        if (st.isDirectory() && n.indexOf('dfl-pack-') === 0) {
+          fs.rmSync(p, { recursive: true, force: true });
+          removed.push(n);
+          continue;
+        }
+        if (/\.part\.json$/i.test(n) && now - st.mtimeMs > STALE_MS) {
+          const base = p.slice(0, -'.part.json'.length);
+          try {
+            fs.rmSync(base, { force: true });
+          } catch (_) {
+            /* ignore */
+          }
+          fs.rmSync(p, { force: true });
+          removed.push(n);
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    return removed;
+  }
+
+  /**
    * v1.6.1：带断点续传的下载。
    * 与 v1.6.0 的差别：整个会话复用同一个临时件路径（不再每次尝试换名），失败后下一次尝试
    * 带上 Range 从已落盘字节续传；只有无法续传的情形（残件超过声明大小、续传区间错位）才
@@ -1398,16 +1441,52 @@ class Updater {
     return runAt(0, Number(o.resumeFrom) > 0 ? Number(o.resumeFrom) : 0);
   }
 
-  /** v1.8.4：按候选源依次拉文本（镜像优先），第一个成功即用；全失败抛最后一个错误 */
+  /**
+   * v1.8.5：全部候选同时竞速（镜像 8 s / 官方 25 s），先拿到合法文本的胜出；
+   * 每个镜像给 1 次网络类重试，官方不重试（25 s 已很长）。
+   * 现场日志曾实测 4 个源串行 8 s = 25 s 才放弃（pack-fetch-failed ms=25003）——并发后最坏约 25 s。
+   */
   fetchTextAny(candidates) {
     const list = (Array.isArray(candidates) ? candidates : []).filter((c) => c && isHttpUrl(c.url));
     if (!list.length) return Promise.reject(makeError('missing-url', '没有可用的更新源地址'));
-    const runAt = (index) =>
-      this.fetchText(list[index].url, { timeoutMs: MIRROR_TIMEOUT_MS }).catch((err) => {
-        if (index + 1 >= list.length) throw err;
-        return runAt(index + 1);
+    const timeoutOf = (c) => (c.name === 'official' ? MANIFEST_TIMEOUT_MS : MIRROR_TIMEOUT_MS);
+    const retryable = (err) => {
+      const code = String((err && err.code) || '');
+      if (/^(timeout|ETIMEDOUT|ECONNRESET|ECONNABORTED|EPIPE|EAI_AGAIN)$/.test(code)) return true;
+      return /net::ERR_/.test(String((err && err.message) || ''));
+    };
+    const attempt = (c) => {
+      const tries = c.name === 'official' ? 1 : 2;
+      const go = (left) =>
+        this.fetchText(c.url, { timeoutMs: timeoutOf(c) }).catch((err) => {
+          if (left > 1 && retryable(err)) {
+            return delay(MANIFEST_RETRY_DELAY_MS).then(() => go(left - 1));
+          }
+          throw err;
+        });
+      return go(tries);
+    };
+    return new Promise((resolve, reject) => {
+      let pending = list.length;
+      let settled = false;
+      list.forEach((c) => {
+        attempt(c).then(
+          (text) => {
+            if (!settled) {
+              settled = true;
+              resolve(text);
+            }
+          },
+          (err) => {
+            pending -= 1;
+            if (!settled && pending === 0) {
+              settled = true;
+              reject(err || makeError('all-failed', '所有更新源都不可用'));
+            }
+          }
+        );
       });
-    return runAt(0);
+    });
   }
 
   /**
@@ -1447,6 +1526,7 @@ class Updater {
         const version = String(manifest.version || '');
         const resumeFrom = this.readResumePoint(stablePath, version, expectedSize);
         this.pruneKeptPackages(stablePath);
+        this.pruneStaleArtifacts();
         // 只申请「还差的那部分」空间，残件已占的字节不再重复计算
         this.assertFreeSpace(Math.max(0, expectedSize - resumeFrom));
         if (resumeFrom > 0 && typeof onProgress === 'function') {
@@ -1474,13 +1554,14 @@ class Updater {
         if (!r.ok) {
           const code = r.err && r.err.code ? String(r.err.code) : 'network';
           if (code === 'aborted') {
-            return { ok: false, reason: 'aborted', message: '下载已取消', attempts, keptPath: '' };
+            return { ok: false, reason: 'aborted', message: '下载已取消', attempts, keptPath: '', phase: 'download' };
           }
           return {
             ok: false,
             reason: code,
             message: describeDownloadFailure(code, r.err, expectedSize, attempts),
             attempts,
+            phase: 'download',
             sourceName: r.sourceName || '',
             triedSources: r.triedSources || [],
             // v1.6.1：回传已落盘字节，界面据此说明「重试将从断点继续」
@@ -1500,6 +1581,7 @@ class Updater {
             ok: false,
             reason: 'hash-mismatch',
             message: describeDownloadFailure('hash-mismatch', res, expectedSize, attempts),
+            phase: 'download',
             attempts,
             keptPath: r.destPath,
             shaExpected: expectedSha,
@@ -1516,6 +1598,7 @@ class Updater {
           ok: false,
           reason: code,
           message: describeDownloadFailure(code, err, expectedSize, 1),
+          phase: 'download',
           attempts: 1,
           keptPath: (err && err.keptPath) || '',
           fileName,
@@ -1542,7 +1625,7 @@ class Updater {
     const startedAt = Date.now();
     const fallback = (reason, message, extra) => {
       logger.write('fallback', Object.assign({ reason, message, ms: Date.now() - startedAt }, extra || {}));
-      return { ok: false, fallback: true, reason, message };
+      return { ok: false, fallback: true, reason, message, phase: 'delta' };
     };
     const version = String((manifest && manifest.version) || '');
     const packName = String((manifest && manifest.packPath) || '').trim();
@@ -1582,6 +1665,7 @@ class Updater {
     const stagingDir = path.join(this.tempRoot, 'dfl-pack-' + version);
     const metaPath = path.join(this.tempRoot, 'pack-' + version + '.json');
     this._ensureDir(this.tempRoot);
+    this.pruneStaleArtifacts();
 
     // 1) 拉字节级清单（几 KB）
     return this.fetchTextAny(metaCandidates)
@@ -1819,8 +1903,9 @@ commitInstaller(opts) {
     // 安装目录或 exe 文件名含中文时路径会被解码成乱码，导致 NSIS 静默安装不落地（实测缺陷）。
     // v1.6.3：先清空历史日志。日志是跨版本累积的，里头残留的 `helper start` 会让本次握手
     // 在脚本一行未跑的情况下误判成功（表现为「程序退了、版本没变、还没有任何报错」）。
+    // v1.8.5：改轮转——保留上一次安装日志为 dfl-update.log.1，跨版本证据不再被直接抹掉
     try {
-      fs.unlinkSync(logPath);
+      if (fs.existsSync(logPath)) fs.renameSync(logPath, logPath + '.1');
     } catch (_) {
       /* 不存在属正常 */
     }
@@ -1871,8 +1956,9 @@ commitPortable(opts) {
     // 安装目录或 exe 文件名含中文时路径会被解码成乱码，导致 NSIS 静默安装不落地（实测缺陷）。
     // v1.6.3：先清空历史日志。日志是跨版本累积的，里头残留的 `helper start` 会让本次握手
     // 在脚本一行未跑的情况下误判成功（表现为「程序退了、版本没变、还没有任何报错」）。
+    // v1.8.5：改轮转——保留上一次安装日志为 dfl-update.log.1，跨版本证据不再被直接抹掉
     try {
-      fs.unlinkSync(logPath);
+      if (fs.existsSync(logPath)) fs.renameSync(logPath, logPath + '.1');
     } catch (_) {
       /* 不存在属正常 */
     }
@@ -2033,8 +2119,9 @@ const helper = this.spawnHelper(helperPath, logPath);
       '',
     ].join('\r\n');
     // v1.6.3 教训：先清历史日志，避免上次残留的 helper start 让本次握手误判成功
+    // v1.8.5：改轮转——保留上一次安装日志为 dfl-update.log.1，跨版本证据不再被直接抹掉
     try {
-      fs.unlinkSync(logPath);
+      if (fs.existsSync(logPath)) fs.renameSync(logPath, logPath + '.1');
     } catch (_) {
       /* 不存在属正常 */
     }
