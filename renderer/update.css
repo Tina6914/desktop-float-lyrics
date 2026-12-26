@@ -402,3 +402,83 @@ body {
   flex: 0 1 auto;
   max-height: 140px;
 }
+
+/* ---------- v1.8.6 ---------- */
+
+/* 收尾说明（M18）：「刚刚完成检查 · 远端最新 vX」，空串时不占位 */
+.status-note {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.52);
+}
+
+.status-note:empty {
+  display: none;
+}
+
+/* 首帧骨架（M14）：检查开始到首个状态之间给一点占位，避免大片空白 */
+.skeleton {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sk-line {
+  display: block;
+  height: 10px;
+  width: 100%;
+  border-radius: 6px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.06));
+  background-size: 200% 100%;
+  animation: sk-shimmer 1.4s ease-in-out infinite;
+}
+
+.sk-line.sk-short {
+  width: 58%;
+}
+
+@keyframes sk-shimmer {
+  0% {
+    background-position: 140% 0;
+  }
+  100% {
+    background-position: -40% 0;
+  }
+}
+
+/* staging 阶段没有可预期的百分比（M9）：改为来回流动的不确定进度 */
+.progress-fill.indeterminate {
+  width: 34% !important;
+  animation: indeterminate-run 1.15s ease-in-out infinite;
+  transition: none;
+}
+
+@keyframes indeterminate-run {
+  0% {
+    transform: translateX(-40%);
+  }
+  100% {
+    transform: translateX(240%);
+  }
+}
+
+/* 中性说明（M6）：校验通过后的「这次改了什么」，用信息色而非报错红 */
+.error-box.info {
+  color: rgba(214, 240, 255, 0.9);
+  background: rgba(127, 212, 255, 0.1);
+  border-color: rgba(127, 212, 255, 0.34);
+}
+
+/* 准备阶段禁用关闭（M11）时的可见反馈 */
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.icon-btn:disabled:hover {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.62);
+}

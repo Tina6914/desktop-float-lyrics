@@ -69,8 +69,15 @@ function t(name, cond, extra) {
 }
 
 function flush() {
+  const body = ['场景=' + SCENARIO + ' 结果：通过 ' + pass + ' / 失败 ' + fail, 'userData=' + tempUserData, 'shots=' + shotDir].concat(lines).join('\n') + '\n';
   try {
-    fs.writeFileSync(RESULT, ['场景=' + SCENARIO + ' 结果：通过 ' + pass + ' / 失败 ' + fail, 'userData=' + tempUserData, 'shots=' + shotDir].concat(lines).join('\n') + '\n', 'utf8');
+    fs.writeFileSync(RESULT, body, 'utf8');
+  } catch (_) {
+    /* ignore */
+  }
+  // 结果文件落在临时 userData 里（跑完可能被清），同时打一份到 stdout 便于取证
+  try {
+    process.stdout.write(body);
   } catch (_) {
     /* ignore */
   }
@@ -266,7 +273,7 @@ async function runAll() {
   // 不等结果态就读 DOM 会拿到空值（trunc 场景实测），属取证时序而非产品问题。
   const settled = await waitFor(async () => {
     const s = await win.webContents.executeJavaScript("(function(){var e=document.getElementById('statusText');return (e&&e.textContent)||'';})()");
-    return /发现新版本|已是最新|更新未完成|下载不完整|已准备好更新|无法检查|未找到/.test(String(s)) ? String(s) : null;
+    return /发现新版本|已是最新|检查更新失败|更新未完成|下载不完整|已准备好更新|无法检查|未找到/.test(String(s)) ? String(s) : null;
   }, 15000, 300);
   t('A 更新窗完成首屏检查并进入结果态', !!settled, settled || '仍停留在检查中');
 
@@ -382,7 +389,11 @@ async function runAll() {
 
   t('D 点击后立即进入下载状态并最终落到结果态', !!after, JSON.stringify(after));
   if (after) {
-    t('D 失败提示写在窗内（状态行「下载不完整，旧版继续运行」）', after.status.indexOf('下载不完整') >= 0 && after.status.indexOf('旧版继续运行') >= 0, after.status);
+    // bad 场景 setup 404（零字节）→「下载中断（未收到数据）」；trunc 场景收到 1000 字节就断 →「下载中断，已下 1.0 KB，可继续」。
+    // 两种情况都属于 phase=空、有/无字节两条分支，绝不能回到旧的「下载不完整」一句糊住。
+    t('D 失败提示写在窗内且按 phase 分派（下载中断 + 已下体积/未收到数据）',
+      after.status.indexOf('下载中断') >= 0 && /未收到数据|可继续/.test(after.status) && after.status.indexOf('下载不完整') < 0,
+      after.status + ' | err=' + String(after.errText).slice(0, 80));
     t('D 状态行带 error 样式（温和提示，不是弹窗）', /error/.test(after.statusCls), after.statusCls);
     t('D 窗内错误说明有具体原因', after.errHidden === false && String(after.errText).length > 0, JSON.stringify(after.errText));
     t('D 下载阶段不弹退出提示、不关主程序（状态行无「关闭」类要求）', /关闭桌面悬浮歌词|需要退出/.test(after.status) === false, after.status);

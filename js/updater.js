@@ -1627,6 +1627,16 @@ class Updater {
       logger.write('fallback', Object.assign({ reason, message, ms: Date.now() - startedAt }, extra || {}));
       return { ok: false, fallback: true, reason, message, phase: 'delta' };
     };
+    // v1.8.6：把「解包完成」「差异算清」两步上报给界面，让 staging 阶段有可见进展，
+    // 不再是下载完就直接跳到校验。回调异常一律吞掉，绝不因界面出错中断更新。
+    const notifyStage = (payload) => {
+      if (typeof o.onStage !== 'function') return;
+      try {
+        o.onStage(payload);
+      } catch (_) {
+        /* 界面回调异常不影响更新链路 */
+      }
+    };
     const version = String((manifest && manifest.version) || '');
     const packName = String((manifest && manifest.packPath) || '').trim();
     const packSize = Number(manifest && manifest.packSize) || 0;
@@ -1734,6 +1744,7 @@ class Updater {
               logger.write('extract-start', { attempt, bytes: buf.length });
               written = zip.extractTo(buf, stagingDir);
               logger.write('extract-ok', { attempt, files: written.length, ms: Date.now() - at });
+              notifyStage({ stage: 'staging', step: 'extract', files: written.length });
               lastErr = null;
               break;
             } catch (err) {
@@ -1794,6 +1805,13 @@ class Updater {
               .filter(Boolean)
               .slice(0, 10)
               .join(','),
+          });
+          notifyStage({
+            stage: 'staging',
+            step: 'diff',
+            files: (written && written.length) || 0,
+            writeFiles: Number(diff.stats && diff.stats.writeFiles) || 0,
+            deleteFiles: Number(diff.stats && diff.stats.deleteFiles) || 0,
           });
           const needExePatch = !!(pack.exePatch && Array.isArray(pack.exePatch.runs) && pack.exePatch.runs.length);
           if (!diff.toWrite.length && !diff.toDelete.length && !needExePatch) {

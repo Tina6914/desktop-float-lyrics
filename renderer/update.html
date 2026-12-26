@@ -30,7 +30,14 @@
     </section>
 
     <main class="body">
-      <div class="status" id="statusText">正在检查更新…</div>
+      <!-- v1.8.6：首帧为空状态 + 骨架，避免写死的「正在检查更新…」与真实状态不一致 -->
+      <div class="status" id="statusText"></div>
+      <div class="status-note" id="statusNote"></div>
+      <div class="skeleton" id="skeleton" hidden>
+        <span class="sk-line"></span>
+        <span class="sk-line"></span>
+        <span class="sk-line sk-short"></span>
+      </div>
 
       <!-- v1.5.8：下载阶段进度（下载期间不关闭主程序，可持续使用软件） -->
       <div class="progress" id="progressWrap" hidden>
@@ -72,7 +79,8 @@
         <!-- v1.6.1：慢网兜底——复制下载链接，交给浏览器 / 下载器断点续传 -->
         <button class="btn ghost" id="copyLinkBtn" type="button" hidden>复制下载链接</button>
         <button class="btn ghost" id="retryBtn" type="button" hidden>重试下载</button>
-        <button class="btn ghost" id="laterBtn" type="button" hidden>以后再说</button>
+        <!-- v1.8.6：文案由 renderFooter 按当前状态赋值（关闭 / 以后再说 / 后台继续，稍后再看） -->
+        <button class="btn ghost" id="laterBtn" type="button" hidden></button>
         <button class="btn primary" id="updateBtn" type="button" hidden>立即更新</button>
       </div>
     </footer>

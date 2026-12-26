@@ -562,20 +562,18 @@ function leftovers(dir) {
       && mainSrc.indexOf('DEFAULT_RELEASES_PAGE_URL } = require') >= 0);
     t('V12 preload 暴露 update.openReleases', preSrc.indexOf('openReleases()') >= 0 && preSrc.indexOf("'update:open-releases'") >= 0);
     t('V12 更新窗有【打开发布页】按钮', updHtml.indexOf('id="openPageBtn"') >= 0 && updHtml.indexOf('打开发布页') >= 0);
-    // v1.6.0：新增 enterInterrupted（升级未完成）也提供该出口，故显示点为 4
-    t('V12 四处失败态显示该按钮、两处成功态隐藏', (updJs.match(/els\.openPageBtn\.hidden = false/g) || []).length === 4
-      && (updJs.match(/els\.openPageBtn\.hidden = true/g) || []).length === 2,
+    // v1.8.6：按钮显隐集中到 renderFooter(view)（一处 show / 一处 hide），不再是分散赋值
+    t('V12 失败态集中显示该按钮、其余状态集中隐藏', (updJs.match(/els\.openPageBtn\.hidden = false/g) || []).length === 1
+      && (updJs.match(/els\.openPageBtn\.hidden = true/g) || []).length === 1,
       'show=' + (updJs.match(/els\.openPageBtn\.hidden = false/g) || []).length + ' hide=' + (updJs.match(/els\.openPageBtn\.hidden = true/g) || []).length);
     t('V12 按钮已接上点击调用 openReleases', updJs.indexOf('els.openPageBtn.addEventListener') >= 0 && updJs.indexOf('api.openReleases()') >= 0);
-    // 三处显示点必须分别落在「检查失败 / 下载失败 / 安装失败」，隐藏点落在 resetActions 与校验通过态
-    const showSites = ['els.openPageBtn.hidden = false'].length;
-    const inRenderResult = /if \(!res \|\| !res\.ok\)[\s\S]{0,400}els\.openPageBtn\.hidden = false/.test(updJs);
-    const inEnterFailed = /function enterFailed[\s\S]{0,600}els\.openPageBtn\.hidden = false/.test(updJs);
-    const inErrorStage = /status\.stage === 'error'[\s\S]{0,600}els\.openPageBtn\.hidden = false/.test(updJs);
-    const inVerifiedHidden = /function enterVerified[\s\S]{0,600}els\.openPageBtn\.hidden = true/.test(updJs);
-    t('V12 检查失败 / 下载失败 / 安装失败三态各自给出出口', inRenderResult && inEnterFailed && inErrorStage,
-      'check=' + inRenderResult + ' dl=' + inEnterFailed + ' err=' + inErrorStage);
-    t('V12 校验通过态收回该入口', inVerifiedHidden && showSites === 1);
+    // 显示条件必须覆盖「检查失败 / 下载失败 / 升级未完成」三类走不通的路径，其余一律走 else 隐藏
+    const inFooterShow = /function renderFooter[\s\S]{0,400}VIEW\.CHECK_FAILED[\s\S]{0,160}VIEW\.FAILED[\s\S]{0,160}VIEW\.INTERRUPTED[\s\S]{0,160}els\.openPageBtn\.hidden = false/.test(updJs);
+    const inFooterElse = /function renderFooter[\s\S]{0,900}\}\s*else\s*\{[\s\S]{0,120}els\.openPageBtn\.hidden = true/.test(updJs);
+    // v1.8.6：enterVerified 内新增「这次改了什么」说明（showInfo 中英混排多行），窗口放宽到 2600
+    const verifiedHides = /function enterVerified[\s\S]{0,2600}renderFooter\(VIEW\.VERIFIED\)/.test(updJs);
+    t('V12 检查失败 / 下载失败 / 升级未完成三态各自给出出口', inFooterShow, 'show=' + inFooterShow);
+    t('V12 校验通过态收回该入口', inFooterElse && verifiedHides, 'else=' + inFooterElse + ' verified=' + verifiedHides);
   }
 
   /* ===== V13 v1.5.9 更新窗隐藏态兜底（CSS display 覆盖 hidden 的回归点） ===== */

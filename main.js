@@ -824,6 +824,18 @@ async function runDownloadPhase(force) {
       const delta = await updater.stageDelta(info.manifest, info.sourceUrl, installDir, onProgress, {
         abortBox,
         exeName: path.basename(app.getPath('exe')),
+        // v1.8.6：增量包下载完不等于「已准备好」——解包、算差异都要让界面看得见，
+        // 否则状态行在下载 100% 后长时间停在原处，用户以为卡住。
+        onStage: (s) => {
+          if (!s || s.stage !== 'staging') return;
+          sendUpdateStatus({
+            stage: 'staging',
+            step: s.step || '',
+            files: Number(s.files) || 0,
+            writeFiles: Number(s.writeFiles) || 0,
+            deleteFiles: Number(s.deleteFiles) || 0,
+          });
+        },
       });
       if (delta && delta.ok && delta.mode === 'delta' && !delta.noop) {
         staged = delta;

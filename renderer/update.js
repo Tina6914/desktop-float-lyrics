@@ -1,14 +1,62 @@
 'use strict';
 
 /**
- * 更新窗（v1.5.8：下载阶段与安装准备阶段分离）
+ * 更新窗（v1.8.6：状态机与文案重构）
  *
- * 时序：检查 → 点「立即更新」进入下载阶段（窗内持续上报进度，主程序不退出、不弹退出提示）
+ * 时序：检查 → 发现新版本 → 点【立即更新】进入下载阶段（窗内持续上报进度，主程序不退出、不弹退出提示）
+ *       → 增量：拉清单 / 解包 / 打补丁（staging，不确定进度）
  *       → 「文件完整 + 大小 + SHA-256」三重校验通过 → 主进程弹「需要关闭桌面悬浮歌词」确认框
  *       → 用户确认后才退出并拉起安装 / 替换脚本。
- * 失败：按「网络停滞中断 / 文件大小校验不匹配 / 哈希校验失败」给出细分文案，
+ * 失败：按 phase（manifest / download / delta / install）分派文案，
  *       保留临时件并在窗内提供【重试下载】，旧版继续运行。
+ *
+ * v1.8.6 结构要点（《v1.8.6-状态机与文案-改动清单与测试计划.md》14 项）：
+ *  - 界面状态唯一来源 viewMode（VIEW.*），按钮语义走 btnIntent，不再从按钮文字反推；
+ *  - 状态行由 setStageStatus(stage, …) 按 STAGE_RANK 写入，低优先级事件不覆盖高优先级文案；
+ *  - 右下按钮显隐与文案统一由 renderFooter(view) 决定，文案常量集中在 FOOTER_TEXT；
+ *  - 包信息由 renderPkgInfo(view, res) 随阶段重算；失败文案由 downloadErrorText 按 phase 分派。
  */
+
+const VIEW = {
+  IDLE: 'idle',
+  CHECKING: 'checking',
+  UP_TO_DATE: 'up-to-date',
+  HAS_UPDATE: 'has-update',
+  DOWNLOADING: 'downloading',
+  STAGING: 'staging',
+  VERIFIED: 'verified',
+  FAILED: 'failed',
+  INTERRUPTED: 'interrupted',
+  PREPARING: 'preparing',
+  CHECK_FAILED: 'check-failed',
+};
+
+const BTN_INTENT = {
+  UPDATE: 'update',
+  RETRY: 'retry',
+  COMMIT: 'commit',
+};
+
+/** 状态行优先级：checking 1 < downloading 2 < retry/resume/fallback 3 < staging 4 < verified 5 < failed/interrupted 6 < preparing 7 */
+const STAGE_RANK = {
+  checking: 1,
+  downloading: 2,
+  retry: 3,
+  resume: 3,
+  'fallback-full': 3,
+  staging: 4,
+  verified: 5,
+  failed: 6,
+  interrupted: 6,
+  preparing: 7,
+};
+
+/** 右下按钮文案集中一处，不再散落在各失败分支（v1.8.6 M16） */
+const FOOTER_TEXT = {
+  CLOSE: '关闭',
+  LATER: '以后再说',
+  BACKGROUND: '后台继续，稍后再看',
+};
 
 const els = {
   closeBtn: document.getElementById('closeBtn'),
@@ -20,6 +68,8 @@ const els = {
   updateSummary: document.getElementById('updateSummary'),
   logDetails: document.getElementById('logDetails'),
   statusText: document.getElementById('statusText'),
+  statusNote: document.getElementById('statusNote'),
+  skeleton: document.getElementById('skeleton'),
   progressWrap: document.getElementById('progressWrap'),
   progressFill: document.getElementById('progressFill'),
   progressText: document.getElementById('progressText'),
@@ -42,13 +92,58 @@ const els = {
 };
 
 let busy = false;
+let viewMode = VIEW.IDLE;
+let btnIntent = BTN_INTENT.UPDATE;
+/** 最近一次检查 / 下载结果：阶段切换时据此重算包信息与按钮 */
+let lastResult = null;
+/** 本次是否已确定改用完整安装包（增量回退后置 true） */
+let pkgUseFull = false;
+/** 状态行当前优先级（粘性文案用） */
+let stageStatusRank = 0;
+
+/* ---------------- 状态行 ---------------- */
 
 function setStatus(text, kind) {
   els.statusText.textContent = text;
   els.statusText.className = `status${kind ? ' ' + kind : ''}`;
 }
 
+/**
+ * 按 stage 写状态行：rank 低于当前的不覆盖（v1.8.6 M8）。
+ * force=true 时无条件写入（状态回退或同阶段重写用）。
+ */
+function setStageStatus(stage, text, kind, opts) {
+  const rank = STAGE_RANK[stage] || 0;
+  const force = !!(opts && opts.force);
+  if (!force && rank < stageStatusRank) return false;
+  stageStatusRank = rank;
+  setStatus(text, kind);
+  return true;
+}
+
+function resetStageStatus() {
+  stageStatusRank = 0;
+}
+
+function setStatusNote(text) {
+  if (els.statusNote) els.statusNote.textContent = String(text || '');
+}
+
+function setSkeleton(on) {
+  if (els.skeleton) els.skeleton.hidden = !on;
+}
+
+/* ---------------- 说明区 ---------------- */
+
 function showError(message) {
+  els.errorBox.className = 'error-box';
+  els.errorBox.textContent = String(message || '');
+  els.errorBox.hidden = false;
+}
+
+/** 中性说明（不是错误）：校验通过后的「这次改了什么」用它，不再写完就藏（v1.8.6 M6） */
+function showInfo(message) {
+  els.errorBox.className = 'error-box info';
   els.errorBox.textContent = String(message || '');
   els.errorBox.hidden = false;
 }
@@ -56,13 +151,15 @@ function showError(message) {
 function hideError() {
   els.errorBox.hidden = true;
   els.errorBox.textContent = '';
+  els.errorBox.className = 'error-box';
 }
 
 function setBusy(value) {
   busy = value;
   els.recheckBtn.disabled = value;
-  if (!value) els.updateBtn.disabled = false;
 }
+
+/* ---------------- 小工具 ---------------- */
 
 function formatSize(bytes) {
   const n = Number(bytes);
@@ -72,8 +169,31 @@ function formatSize(bytes) {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
+/** 散文句里表示「大约多少」：只给大概量级，返回空串表示没有数据（v1.8.6 M5） */
+function approxSize(bytes) {
+  const s = formatSize(bytes);
+  return s ? '约 ' + s : '';
+}
+
 function baseName(p) {
   return String(p || '').split(/[\\/]/).pop();
+}
+
+function hostOf(url) {
+  const m = String(url || '').match(/^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i);
+  return m ? m[1] : '';
+}
+
+/** 「替换 3 个文件、删除 1 个旧文件」；无变化时返回空串 */
+function changesText(stats) {
+  const st = stats || {};
+  const w = Number(st.writeFiles) > 0 ? Number(st.writeFiles) : 0;
+  const d = Number(st.deleteFiles) > 0 ? Number(st.deleteFiles) : 0;
+  if (!w && !d) return '';
+  const parts = [];
+  if (w) parts.push('替换 ' + w + ' 个文件');
+  if (d) parts.push('删除 ' + d + ' 个旧文件');
+  return parts.join('、');
 }
 
 /* ---------------- 下载速度与剩余时间（v1.6.5） ---------------- */
@@ -87,17 +207,27 @@ function resetRate() {
 
 /* ---------------- 下载进度（v1.5.8） ---------------- */
 
+/** 不确定进度（staging 阶段没有可预期的百分比，v1.8.6 M9） */
+function setIndeterminate(on) {
+  if (!els.progressFill) return;
+  els.progressFill.classList.toggle('indeterminate', !!on);
+}
+
 function showProgress() {
+  setSkeleton(false);
   els.progressWrap.hidden = false;
 }
 
 function hideProgress() {
+  setSkeleton(false);
   els.progressWrap.hidden = true;
+  setIndeterminate(false);
   if (els.progressFill) els.progressFill.style.width = '0%';
   resetRate();
 }
 
 function renderProgress(s) {
+  setIndeterminate(false);
   const total = Number(s.total) > 0 ? Number(s.total) : 0;
   const loaded = Number(s.loaded) > 0 ? Number(s.loaded) : 0;
   const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
@@ -125,8 +255,13 @@ function renderProgress(s) {
     : `已下载 ${formatSize(loaded)}${rateNote}${retryNote}`;
 }
 
-/* ---------------- 生效更新源展示（v1.5.8） ---------------- */
+/* ---------------- 生效更新源展示（v1.5.8 / v1.8.6 M17） ---------------- */
 
+/**
+ * 来源行改「源名 · 域名」两段式：镜像的完整 URL 只进 title。
+ * 镜像 URL 本身是代理形式（https://gh-proxy.com/https://github.com/…），
+ * 直接展示会二次拼接前缀并被单行省略号截断，看不到有效信息。
+ */
 function renderSourceMeta(res) {
   if (!res) return;
   if (res.currentVersion) els.currentVersion.textContent = 'v' + res.currentVersion;
@@ -140,16 +275,31 @@ function renderSourceMeta(res) {
   // v1.8.4：清单来自国内镜像时如实标出，排障时一眼看出这次走的是哪条路
   const srcName = String(res.sourceName || '');
   const isMirror = !isDebug && !!srcName && srcName !== 'official';
-  const shown = isDebug
-    ? res.sourceKind === 'remote'
-      ? res.sourceUrl || ''
-      : res.sourceDir || ''
-    : isMirror
-      ? (res.sourceLabel || '国内镜像 ' + srcName) + '：' + (res.sourceUrl || '')
-      : res.sourceUrl || '官方服务器（GitHub Releases）';
+
+  let shown = '';
+  let full = '';
+  if (isDebug) {
+    shown = res.sourceKind === 'remote' ? res.sourceUrl || '' : res.sourceDir || '';
+    full = shown;
+  } else if (isMirror) {
+    const label = String(res.sourceLabel || '国内镜像 ' + srcName).replace(/[：:]\s*$/, '');
+    const host = hostOf(res.sourceUrl);
+    // M17：一律「源名 · 域名」两段式；源名自带域名（如「国内镜像 gh-proxy.com」）时先剥掉，避免域名重复
+    if (host) {
+      const bare = label.split(host).join(' ').replace(/\s+/g, ' ').trim();
+      shown = bare && bare !== host ? bare + ' · ' + host : host;
+    } else {
+      shown = label;
+    }
+    full = String(res.sourceUrl || '');
+  } else {
+    shown = '官方服务器（GitHub Releases）';
+    full = String(res.sourceUrl || '');
+  }
+
   if (shown) {
     els.sourcePath.textContent = shown;
-    els.sourcePath.title = shown;
+    els.sourcePath.title = full || shown;
   }
   if (els.sourceBadge) {
     els.sourceBadge.hidden = false;
@@ -157,39 +307,181 @@ function renderSourceMeta(res) {
   }
 }
 
-function resetActions() {
-  els.updateBox.hidden = true;
-  els.updateBtn.hidden = true;
-  els.retryBtn.hidden = true;
-  els.openPageBtn.hidden = true;
-  if (els.copyLinkBtn) els.copyLinkBtn.hidden = true;
-  if (els.openInstallerBtn) els.openInstallerBtn.hidden = true;
-  els.laterBtn.hidden = true;
-  hideProgress();
+/* ---------------- 包信息（v1.8.6 M1/M12） ---------------- */
+
+function pkgKind(r) {
+  if (!r) return null;
+  if (r.mode === 'portable') return 'portable';
+  if (pkgUseFull || r.fullOnly === true || !(Number(r.packSize) > 0)) return 'full';
+  return 'delta';
 }
 
-function renderResult(res) {
+function packageName(r) {
+  return baseName(r.portablePath) || baseName(r.setupPath);
+}
+
+/**
+ * 包信息随阶段重算：同一时刻只说一件事，不出现「正在下载完整安装包」与
+ * 「不再下载完整安装包」并存（U1）。
+ */
+function renderPkgInfo(view, res) {
+  const r = res || lastResult || null;
+  if (!els.pkgInfo) return;
+  const kind = pkgKind(r);
+  if (!kind) {
+    els.pkgInfo.textContent = '';
+    return;
+  }
+  if (kind === 'portable') {
+    const name = packageName(r);
+    const size = r.portableSize != null ? formatSize(r.portableSize) : '';
+    els.pkgInfo.textContent = `新版便携版文件：${name}${size ? '（' + size + '）' : ''}，校验通过并确认关闭后才替换当前 portable exe`;
+    return;
+  }
+  if (kind === 'full') {
+    const name = baseName(r.setupPath);
+    const size = approxSize(r.fileSize);
+    const tail = name ? '：' + name + (size ? '（' + size + '）' : '') : size ? '（' + size + '）' : '';
+    if (view === VIEW.DOWNLOADING) els.pkgInfo.textContent = '已改用完整安装包，正在下载' + tail;
+    else if (view === VIEW.STAGING) els.pkgInfo.textContent = '正在解包完整安装包' + tail;
+    else if (view === VIEW.VERIFIED) els.pkgInfo.textContent = '完整安装包已下载并校验' + tail;
+    else if (view === VIEW.FAILED || view === VIEW.INTERRUPTED) els.pkgInfo.textContent = '完整安装包' + tail;
+    else els.pkgInfo.textContent = '安装包' + tail;
+    return;
+  }
+  // 增量
+  const packSize = approxSize(r.packSize);
+  const changes = changesText(r.delta && r.delta.stats);
+  if (view === VIEW.DOWNLOADING) {
+    els.pkgInfo.textContent = '增量更新：正在下载变化部分' + (packSize ? '（' + packSize + '）' : '') + '，不再下载完整安装包';
+  } else if (view === VIEW.STAGING) {
+    els.pkgInfo.textContent = '正在准备增量文件' + (changes ? '（' + changes + '）' : '') + '，不会再下载完整安装包';
+  } else if (view === VIEW.VERIFIED) {
+    els.pkgInfo.textContent = '本次只' + (changes || '替换少量文件') + (packSize ? '（' + packSize + '）' : '') + '，不下载完整安装包';
+  } else if (view === VIEW.FAILED || view === VIEW.INTERRUPTED) {
+    els.pkgInfo.textContent = '增量更新' + (packSize ? '（' + packSize + '）' : '');
+  } else {
+    els.pkgInfo.textContent = '增量更新：只下载变化部分' + (packSize ? '（' + packSize + '）' : '') + '，不再下载完整安装包';
+  }
+}
+
+/* ---------------- 失败文案（v1.8.6 M2） ---------------- */
+
+/**
+ * 按 phase 分派：检查阶段的失败不能套「下载不完整」，
+ * 增量阶段与安装阶段各有各的说法；有已下字节时明确「不会白下」。
+ */
+function downloadErrorText(res) {
+  const r = res || {};
+  const phase = String(r.phase || '');
+  const got = Number(r.loadedBytes) > 0 ? Number(r.loadedBytes) : 0;
+
+  if (phase === 'manifest' || phase === 'check') {
+    return { status: '更新检查失败，尚未开始下载', note: '这次没有取到更新清单，还没有开始下载，重试只会重新检查一次。' };
+  }
+  if (phase === 'delta') {
+    return {
+      status: got ? '增量准备失败，已下 ' + formatSize(got) + '，可继续' : '增量准备失败，可改用完整安装包',
+      note: '增量阶段失败不影响旧版运行；点【重试下载】会重新尝试，必要时自动改用完整安装包。',
+    };
+  }
+  if (phase === 'install') {
+    return { status: '安装没能启动，旧版继续运行', note: '安装包已保留，可用【打开安装包】手动完成安装。' };
+  }
+  if (!got) {
+    return { status: '下载中断（未收到数据）', note: '这次一个字节都没收到，多半是网络或镜像不可达；点【重试下载】会重新开始。' };
+  }
+  return {
+    status: '下载中断，已下 ' + formatSize(got) + '，可继续',
+    note: '已下载 ' + formatSize(got) + '，点【重试下载】会从断点继续，不会从头重下。',
+  };
+}
+
+/* ---------------- 按钮区（v1.8.6 M16） ---------------- */
+
+/**
+ * 右下按钮显隐与文案的唯一出口：无更新 / 检查失败 / 下载失败 / 升级未完成 → 【关闭】，
+ * 下载中 / 准备文件 → 【后台继续，稍后再看】，就绪 → 【以后再说】，准备安装 → 全部隐藏。
+ */
+function renderFooter(view) {
+  // 兜底入口只给「走不通」的路径：检查失败 / 下载失败 / 升级未完成
+  if (view === VIEW.CHECK_FAILED || view === VIEW.FAILED || view === VIEW.INTERRUPTED) {
+    els.openPageBtn.hidden = false;
+  } else {
+    els.openPageBtn.hidden = true;
+  }
+
+  if (els.copyLinkBtn) els.copyLinkBtn.hidden = view !== VIEW.FAILED;
+  if (els.openInstallerBtn) els.openInstallerBtn.hidden = view !== VIEW.INTERRUPTED;
+
+  els.retryBtn.hidden = view !== VIEW.FAILED;
+
+  const showUpdate =
+    view === VIEW.HAS_UPDATE || view === VIEW.DOWNLOADING || view === VIEW.VERIFIED || view === VIEW.FAILED;
+  els.updateBtn.hidden = !showUpdate;
+  els.updateBtn.disabled = view === VIEW.DOWNLOADING;
+  if (view === VIEW.HAS_UPDATE) els.updateBtn.textContent = '立即更新';
+  else if (view === VIEW.DOWNLOADING) els.updateBtn.textContent = '下载中…';
+  else if (view === VIEW.VERIFIED) els.updateBtn.textContent = '立即升级';
+  else if (view === VIEW.FAILED) els.updateBtn.textContent = '立即更新';
+
+  let laterText = '';
+  if (view === VIEW.UP_TO_DATE || view === VIEW.CHECK_FAILED || view === VIEW.FAILED || view === VIEW.INTERRUPTED) {
+    laterText = FOOTER_TEXT.CLOSE;
+  } else if (view === VIEW.DOWNLOADING || view === VIEW.STAGING) {
+    laterText = FOOTER_TEXT.BACKGROUND;
+  } else if (view === VIEW.VERIFIED || view === VIEW.HAS_UPDATE) {
+    laterText = FOOTER_TEXT.LATER;
+  }
+  els.laterBtn.hidden = !laterText;
+  if (laterText) els.laterBtn.textContent = laterText;
+}
+
+function resetActions() {
+  els.updateBox.hidden = true;
+  els.retryBtn.hidden = true;
+  if (els.copyLinkBtn) els.copyLinkBtn.hidden = true;
+  if (els.openInstallerBtn) els.openInstallerBtn.hidden = true;
+  hideProgress();
   hideError();
+  setStatusNote('');
+  setSkeleton(false);
+}
+
+/* ---------------- 结果态 ---------------- */
+
+function renderResult(res) {
   resetActions();
+  resetStageStatus();
+  pkgUseFull = !!(res && res.ok && res.fullOnly === true);
 
   if (!res || !res.ok) {
-    setStatus('检查更新失败', 'error');
+    lastResult = res || null;
+    viewMode = VIEW.CHECK_FAILED;
+    btnIntent = BTN_INTENT.RETRY;
+    setStageStatus('check-failed', '检查更新失败', 'error', { force: true });
     // v1.5.8：本地源与远程源的失败原因已拆细，直接展示主进程给到的具体说明
     showError((res && res.message) || '无法读取更新信息，请确认更新源地址或本地文件夹可用');
     // v1.5.8 修订：检查失败时给一条能自己走通的路（打开发布页手动下载），不再让用户对着红字卡死
-    els.openPageBtn.hidden = false;
-    els.laterBtn.hidden = false;
+    renderFooter(VIEW.CHECK_FAILED);
     return;
   }
 
+  lastResult = res;
   renderSourceMeta(res);
 
   if (!res.hasUpdate) {
-    setStatus('已是最新版本', 'up-to-date');
-    els.laterBtn.hidden = false;
+    // v1.8.6 M18：只有一句「已是最新版本」分不清是刚查过还是缓存，补一行收尾信息
+    viewMode = VIEW.UP_TO_DATE;
+    btnIntent = BTN_INTENT.UPDATE;
+    setStageStatus('up-to-date', '已是最新版本', 'up-to-date', { force: true });
+    setStatusNote('刚刚完成检查 · 远端最新 v' + (res.latestVersion || res.currentVersion || ''));
+    renderFooter(VIEW.UP_TO_DATE);
     return;
   }
 
+  viewMode = VIEW.HAS_UPDATE;
+  btnIntent = BTN_INTENT.UPDATE;
   els.updateBox.hidden = false;
   els.curVer.textContent = 'v' + res.currentVersion;
   els.latestVer.textContent = 'v' + res.latestVersion;
@@ -198,39 +490,31 @@ function renderResult(res) {
   els.changelog.textContent = res.changelog || '（无更新日志）';
   if (els.logDetails) els.logDetails.open = false;
 
-  if (res.mode === 'portable') {
-    const name = baseName(res.portablePath) || baseName(res.setupPath);
-    const size = res.portableSize != null ? formatSize(res.portableSize) : '';
-    els.pkgInfo.textContent = `新版便携版文件：${name}${size ? '（' + size + '）' : ''}，校验通过并确认关闭后才替换当前 portable exe`;
-  } else if (res.packSize && res.fullOnly !== true) {
-    // v1.6.6：增量可用时先说清楚「不用再下完整安装包」，这是本次改动的核心收益
-    els.pkgInfo.textContent = `增量更新：只下载变化部分（约 ${formatSize(res.packSize)}），不再下载完整安装包`;
-  } else {
-    els.pkgInfo.textContent = `安装包：${baseName(res.setupPath)}（${formatSize(res.fileSize)}）`;
-  }
-
-  setStatus('发现新版本，是否立即更新？', 'has-update');
-  els.updateBtn.hidden = false;
-  els.updateBtn.textContent = '立即更新';
-  els.laterBtn.hidden = false;
+  renderPkgInfo(VIEW.HAS_UPDATE, res);
+  setStageStatus('has-update', '发现新版本，是否立即更新？', 'has-update', { force: true });
+  renderFooter(VIEW.HAS_UPDATE);
 }
 
-/* ---------------- 下载 / 安装准备两阶段界面状态 ---------------- */
+/* ---------------- 下载 / 准备 / 就绪 / 失败 / 中断 ---------------- */
 
 function enterDownloading(s) {
   setBusy(true);
   hideError();
   showProgress();
+  viewMode = VIEW.DOWNLOADING;
+  btnIntent = BTN_INTENT.UPDATE;
   if (s) renderProgress(s);
-  els.updateBtn.hidden = false;
-  els.updateBtn.disabled = true;
-  els.updateBtn.textContent = '下载中…';
-  els.retryBtn.hidden = true;
-  setStatus('正在后台下载安装包，可继续使用软件（未关闭程序）', 'has-update');
+  renderPkgInfo(VIEW.DOWNLOADING, lastResult);
+  // v1.8.6 N1：下载期间关窗不影响下载，右下按钮文案与这句保持一致
+  setStageStatus('downloading', '正在后台下载安装包，可继续使用软件（未关闭程序）', 'has-update');
+  setStatusNote('关闭本窗口不影响下载，可随时回来查看进度。');
+  renderFooter(VIEW.DOWNLOADING);
 }
 
 function enterRetrying(s) {
   showProgress();
+  viewMode = VIEW.DOWNLOADING;
+  btnIntent = BTN_INTENT.UPDATE;
   if (s) renderProgress(s);
   const reason =
     s && s.reason === 'size-mismatch'
@@ -244,40 +528,81 @@ function enterRetrying(s) {
       : '下载中断';
   const nth = s ? Number(s.attempt) || 0 : 0;
   const max = s ? Number(s.maxRetries) || 3 : 3;
-  setStatus(`${reason}，正在从断点继续（第 ${nth}/${max} 次）…`, 'has-update');
+  renderPkgInfo(VIEW.DOWNLOADING, lastResult);
+  setStageStatus('retry', `${reason}，正在从断点继续（第 ${nth}/${max} 次）…`, 'has-update');
+  setStatusNote('关闭本窗口不影响下载，可随时回来查看进度。');
+  renderFooter(VIEW.DOWNLOADING);
 }
 
-function enterVerified(res) {
+/** 增量准备阶段（拉清单 / 解包 / 打补丁）：没有可预期的百分比，用不确定进度（v1.8.6 M9） */
+function enterStaging(status) {
+  setBusy(true);
+  hideError();
+  showProgress();
+  setIndeterminate(true);
+  if (els.progressText) els.progressText.textContent = '正在替换文件，不会重新下载';
+  viewMode = VIEW.STAGING;
+  btnIntent = BTN_INTENT.UPDATE;
+
+  const st = status || {};
+  const files = Number(st.files) > 0 ? Number(st.files) : Number(st.writeFiles) > 0 ? Number(st.writeFiles) : 0;
+  if (files > 0) {
+    lastResult = Object.assign({}, lastResult || {}, {
+      updateMode: 'delta',
+      delta: Object.assign({}, (lastResult && lastResult.delta) || {}, {
+        stats: Object.assign({}, (lastResult && lastResult.delta && lastResult.delta.stats) || {}, { writeFiles: files }),
+      }),
+    });
+  }
+
+  renderPkgInfo(VIEW.STAGING, lastResult);
+  setStageStatus('staging', st.message || '正在准备增量文件（解包与替换）…', 'has-update');
+  setStatusNote('这一步只处理已下载的变化部分，不会重新下载。');
+  renderFooter(VIEW.STAGING);
+}
+
+function enterVerified(res, opts) {
+  const r = Object.assign({}, lastResult || {}, res || {});
+  lastResult = r;
+  if (r.updateMode === 'delta') pkgUseFull = false;
+
   setBusy(false);
   hideProgress();
-  els.updateBtn.hidden = false;
-  els.updateBtn.disabled = false;
-  els.updateBtn.textContent = '立即升级';
-  els.retryBtn.hidden = true;
-  // 校验通过就不再需要手动兜底入口
-  els.openPageBtn.hidden = true;
-  els.laterBtn.hidden = false;
-  const size = res && res.size ? formatSize(res.size) : '';
-  const delta = res && res.updateMode === 'delta' ? (res.delta || {}) : null;
+  viewMode = VIEW.VERIFIED;
+  btnIntent = BTN_INTENT.COMMIT;
+  resetStageStatus();
+
+  const size = r.size ? formatSize(r.size) : '';
+  const delta = r.updateMode === 'delta' ? r.delta || {} : null;
+  const deferred = !!(opts && opts.deferred);
+
   if (delta) {
     // v1.6.6：把「这次到底改了什么」讲清楚——用户才敢点升级
-    const st = delta.stats || {};
-    const parts = [];
-    if (Number(st.writeFiles) > 0) parts.push('替换 ' + Number(st.writeFiles) + ' 个文件');
-    if (Number(st.deleteFiles) > 0) parts.push('删除 ' + Number(st.deleteFiles) + ' 个旧文件');
-    const what = parts.length ? parts.join('、') : '少量文件';
-    setStatus('增量更新已就绪（' + what + '）', 'has-update');
-    showError(
+    const what = changesText(delta.stats) || '少量文件';
+    if (deferred) {
+      setStageStatus('verified', '增量更新已就绪（' + what + '），点【立即升级】继续', 'has-update', { force: true });
+    } else {
+      setStageStatus('verified', '增量更新已就绪（' + what + '）', 'has-update', { force: true });
+    }
+    // v1.8.6 M6：这段说明不再写完就藏起来，用中性样式常显
+    showInfo(
       '本次只下载了变化部分' + (size ? '（' + size + '）' : '') + '：' + what + '。\n' +
         '确认关闭桌面悬浮歌词后开始替换；歌词缓存、曲库配置与设置都不在替换范围内。\n' +
         '替换失败会自动恢复旧版，并改用完整安装包下载。'
     );
-    els.errorBox.hidden = true;
-    return;
+  } else {
+    if (deferred) {
+      setStageStatus('verified', '安装包已就绪，点【立即升级】继续', 'has-update', { force: true });
+    } else {
+      setStageStatus('verified', '校验通过，等待确认关闭程序升级', 'has-update', { force: true });
+    }
+    showInfo(
+      '安装包已下载并完成大小与 SHA-256 校验' + (size ? '（' + size + '）' : '') +
+        '。确认关闭桌面悬浮歌词后即可安装；歌词缓存与曲库配置不会丢失。'
+    );
   }
-  setStatus('校验通过，等待确认关闭程序升级', 'has-update');
-  showError('安装包已下载并完成大小与 SHA-256 校验' + (size ? '（' + size + '）' : '') + '。确认关闭桌面悬浮歌词后即可安装；歌词缓存与曲库配置不会丢失。');
-  els.errorBox.hidden = true;
+  renderPkgInfo(VIEW.VERIFIED, r);
+  renderFooter(VIEW.VERIFIED);
 }
 
 /**
@@ -301,30 +626,35 @@ function enterFailed(res) {
     enterInterrupted(res);
     return;
   }
+  lastResult = Object.assign({}, lastResult || {}, res || {});
   setBusy(false);
   hideProgress();
-  els.updateBtn.hidden = false;
-  els.updateBtn.disabled = false;
-  els.updateBtn.textContent = '立即更新';
-  els.retryBtn.hidden = false;
-  els.openPageBtn.hidden = false;
-  if (els.copyLinkBtn) els.copyLinkBtn.hidden = false;
-  els.laterBtn.hidden = false;
-  // v1.6.1：已下字节 > 0 时明确说明「不会白下」——慢网用户最怕从头重来
-  const got = res && Number(res.loadedBytes) > 0 ? Number(res.loadedBytes) : 0;
-  setStatus(got ? '下载中断，已下部分会保留，重试从断点继续' : '下载不完整，旧版继续运行', 'error');
+  viewMode = VIEW.FAILED;
+  btnIntent = BTN_INTENT.RETRY;
+
+  // v1.8.6 M2：状态行与红框按 phase 同源生成，检查失败不再套用「下载不完整」
+  const detail = downloadErrorText(res);
+  setStageStatus('failed', detail.status, 'error', { force: true });
+  renderPkgInfo(VIEW.FAILED, lastResult);
   const kept = res && res.keptPath ? '\n保留的临时包：' + baseName(res.keptPath) : '';
-  const resumeNote = got ? '\n已下载 ' + formatSize(got) + '，点【重试下载】会从断点继续，不会从头重下。' : '';
-  showError(((res && res.message) || '下载安装包失败，旧版继续运行') + resumeNote + kept);
+  const note = detail.note ? '\n' + detail.note : '';
+  showError(((res && res.message) || '下载安装包失败，旧版继续运行') + note + kept);
+  renderFooter(VIEW.FAILED);
 }
 
+/** 准备安装：这一阶段界面全锁，标题栏关闭也禁用，避免用户以为还能取消（v1.8.6 N2） */
 function enterPreparing() {
   setBusy(true);
   hideProgress();
-  els.retryBtn.hidden = true;
-  els.laterBtn.hidden = true;
-  els.updateBtn.hidden = true;
-  setStatus('正在关闭程序并安装新版本…', 'preparing');
+  viewMode = VIEW.PREPARING;
+  btnIntent = BTN_INTENT.COMMIT;
+  if (els.closeBtn) {
+    els.closeBtn.disabled = true;
+    els.closeBtn.title = '正在安装新版本，请勿关闭';
+  }
+  setStageStatus('preparing', '正在关闭程序并安装新版本…', 'preparing', { force: true });
+  setStatusNote('安装开始后窗口会自动关闭，无需操作。');
+  renderFooter(VIEW.PREPARING);
 }
 
 /**
@@ -335,12 +665,11 @@ function enterInterrupted(res) {
   setBusy(false);
   hideProgress();
   els.updateBox.hidden = true;
-  els.updateBtn.hidden = true;
-  els.retryBtn.hidden = true;
-  els.openPageBtn.hidden = false;
+  viewMode = VIEW.INTERRUPTED;
+  btnIntent = BTN_INTENT.RETRY;
+  setStageStatus('interrupted', '升级未完成，旧版继续运行', 'error', { force: true });
   if (els.openInstallerBtn) els.openInstallerBtn.hidden = false;
-  els.laterBtn.hidden = false;
-  setStatus('升级未完成，旧版继续运行', 'error');
+  renderFooter(VIEW.INTERRUPTED);
   const savedPath = res && res.installerPath ? res.installerPath : '';
   const logPath = res && res.logPath ? res.logPath : '';
   const reason = (res && res.message) || '安装助手未能启动';
@@ -350,6 +679,22 @@ function enterInterrupted(res) {
       (logPath ? '\n助手日志：' + logPath + '（日志为空即说明脚本没有执行）' : '') +
       '\n点击【打开安装包】会把它放到「下载」文件夹并选中；先退出桌面悬浮歌词，再双击该文件完成安装。'
   );
+}
+
+/* ---------------- 首帧 / 检查 / 下载入口 ---------------- */
+
+/** 首帧：不写死「正在检查更新…」，给空状态 + 骨架，等真实结果再落文案（v1.8.6 N10） */
+function enterChecking() {
+  viewMode = VIEW.CHECKING;
+  btnIntent = BTN_INTENT.UPDATE;
+  resetStageStatus();
+  setBusy(true);
+  setStatus('', '');
+  setStatusNote('');
+  hideError();
+  hideProgress();
+  setSkeleton(true);
+  renderFooter(VIEW.CHECKING);
 }
 
 async function loadSource() {
@@ -364,14 +709,17 @@ async function loadSource() {
 
 async function runCheck() {
   if (!window.lyricsAPI || !window.lyricsAPI.update || typeof window.lyricsAPI.update.check !== 'function') {
-    setStatus('更新接口不可用', 'error');
+    setSkeleton(false);
+    viewMode = VIEW.CHECK_FAILED;
+    setStageStatus('check-failed', '更新接口不可用', 'error', { force: true });
     showError('更新接口未就绪，请重启程序后重试');
+    renderFooter(VIEW.CHECK_FAILED);
     return;
   }
-  setBusy(true);
-  hideError();
   resetActions();
-  setStatus('正在检查更新…');
+  pkgUseFull = false;
+  enterChecking();
+  setStageStatus('checking', '正在检查更新…', 'has-update', { force: true });
 
   let res;
   try {
@@ -403,14 +751,18 @@ async function runDownloadPhase(apiMethod, apiArgs) {
   if (!res.ok) {
     if (res.stage === 'failed' || res.reason !== 'no-update') enterFailed(res);
     else {
+      // 已经是最新：退回无更新态，不留一个「下载中」的空壳
       setBusy(false);
-      setStatus('当前已是最新版本', 'up-to-date');
+      hideProgress();
+      viewMode = VIEW.UP_TO_DATE;
+      setStageStatus('up-to-date', '当前已是最新版本', 'up-to-date', { force: true });
+      renderFooter(VIEW.UP_TO_DATE);
     }
     return;
   }
   // 下载并校验通过：主进程已弹确认框，此处按用户选择落界面状态
   if (res.stage === 'preparing') enterPreparing();
-  else if (res.stage === 'deferred' || res.stage === 'verified') enterVerified(res);
+  else if (res.stage === 'deferred') enterVerified(res, { deferred: true });
   else enterVerified(res);
 }
 
@@ -441,6 +793,7 @@ async function restoreState() {
     return null;
   }
   if (!st || !st.ok || st.state === 'idle') return null;
+  if (st.result) lastResult = st.result;
   if (st.state === 'downloading') {
     enterDownloading((st.lastStatus && st.lastStatus.stage === 'downloading' && st.lastStatus) || null);
     return st;
@@ -461,16 +814,18 @@ async function restoreState() {
   return st;
 }
 
+/* ---------------- 事件绑定 ---------------- */
+
 document.addEventListener('DOMContentLoaded', () => {
   els.closeBtn.addEventListener('click', dismiss);
   els.laterBtn.addEventListener('click', dismiss);
   els.recheckBtn.addEventListener('click', runCheck);
   els.updateBtn.addEventListener('click', () => {
-    // 已校验通过时该按钮语义为「立即升级」，直接走安装准备阶段
-    if (els.updateBtn.textContent === '立即升级') onCommit();
+    // v1.8.6 M7：按钮语义走 btnIntent，不再从按钮文字反推
+    if (btnIntent === BTN_INTENT.COMMIT) onCommit();
     else onUpdate();
   });
-    els.retryBtn.addEventListener('click', onRetry);
+  els.retryBtn.addEventListener('click', onRetry);
   // v1.5.8 修订：失败态【打开发布页】——检查或下载走不通时，用户至少能自己拿到安装包
   els.openPageBtn.addEventListener('click', () => {
     const api = window.lyricsAPI && window.lyricsAPI.update;
@@ -537,21 +892,34 @@ document.addEventListener('DOMContentLoaded', () => {
       if (status.stage === 'resume') {
         // v1.6.1：跨 App 重启后从断点接着下
         enterDownloading(status);
-        setStatus('发现上次未下完的安装包，从断点继续下载（已下部分不会作废）', 'has-update');
+        setStageStatus('resume', '发现上次未下完的安装包，从断点继续下载（已下部分不会作废）', 'has-update');
         return;
       }
       if (status.stage === 'retry') {
         enterRetrying(status);
         return;
       }
+      // v1.8.6 M9：增量拉清单 / 解包 / 打补丁单独成阶段，界面给不确定进度
+      if (status.stage === 'staging') {
+        enterStaging(status);
+        return;
+      }
       if (status.stage === 'verified') {
-        setStatus('正在校验文件大小与 SHA-256…', 'has-update');
+        setStageStatus('verified', '正在校验文件大小与 SHA-256…', 'has-update');
         return;
       }
       // v1.6.6：增量不可用时静默切换全量——用户只需知道「正在下完整安装包」，不当作失败
       if (status.stage === 'fallback-full') {
         // v1.8.1：显示主进程按 reason 生成的具体原因，不再笼统说“不可用”
-        setStatus(status.message || '增量更新不可用，正在下载完整安装包…', 'has-update');
+        // v1.8.6 M9 修复：此分支必须切回 DOWNLOADING 视图（否则视图停在 staging，
+        // 主按钮不显示「下载中…」、进度条也停在不确定态）
+        pkgUseFull = true;
+        enterDownloading(null);
+        setIndeterminate(false);
+        if (els.progressFill) els.progressFill.style.width = '0%';
+        els.progressText.textContent = '准备下载完整安装包…';
+        renderPkgInfo(VIEW.DOWNLOADING, lastResult);
+        setStageStatus('fallback-full', status.message || '增量更新不可用，正在下载完整安装包…', 'has-update', { force: true });
         return;
       }
       if (status.stage === 'await-user') {
@@ -569,21 +937,12 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       if (status.stage === 'failed') {
         enterFailed(status);
-        return;
-      }
-      if (status.stage === 'error') {
-        setBusy(false);
-        hideProgress();
-        els.updateBtn.hidden = false;
-        els.updateBtn.disabled = false;
-        els.updateBtn.textContent = '立即更新';
-        els.openPageBtn.hidden = false;
-        setStatus('更新失败，旧版继续运行', 'error');
-        showError(status.message || '启动安装程序失败，旧版继续运行');
       }
     });
   }
 
+  // 首帧空状态 + 骨架（v1.8.6 N10），结果回来再落文案
+  enterChecking();
   loadSource();
   restoreState().then((st) => {
     // 正在下载或已有结果时不再重跑检查，避免覆盖当前状态
