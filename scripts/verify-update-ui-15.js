@@ -382,7 +382,7 @@ async function runAll() {
   await win.webContents.executeJavaScript("document.getElementById('updateBtn').click()");
   const after = await waitFor(async () => {
     const v = await win.webContents.executeJavaScript(
-      "(function(){var s=document.getElementById('statusText');var e=document.getElementById('errorBox');var b=document.getElementById('updateBtn');var r=document.getElementById('retryBtn');var p=document.getElementById('progressWrap');return {status:s?s.textContent:'',statusCls:s?s.className:'',errHidden:e?e.hidden:true,errText:e?e.textContent:'',btnText:b?b.textContent:'',btnDisabled:b?b.disabled:true,btnHidden:b?b.hidden:true,retryVisible:r?r.hidden===false:false,progressVisible:p?p.hidden===false:false,progressText:(document.getElementById('progressText')||{}).textContent||''};})()"
+      "(function(){var s=document.getElementById('statusText');var e=document.getElementById('errorBox');var b=document.getElementById('updateBtn');var r=document.getElementById('retryBtn');var p=document.getElementById('progressWrap');return {status:s?s.textContent:'',statusCls:s?s.className:'',errHidden:e?e.hidden:true,errText:e?e.textContent:'',btnText:b?b.textContent:'',btnDisabled:b?b.disabled:true,btnHidden:b?b.hidden:true,retryVisible:r?r.hidden===false:false,retryText:r?r.textContent:'',retryCls:r?r.className:'',progressVisible:p?p.hidden===false:false,progressText:(document.getElementById('progressText')||{}).textContent||''};})()"
     );
     return v && v.status && !/^正在/.test(v.status) && (v.errHidden === false || v.status.indexOf('已准备好更新') >= 0) ? v : null;
   }, 90000, 400);
@@ -398,7 +398,9 @@ async function runAll() {
     t('D 窗内错误说明有具体原因', after.errHidden === false && String(after.errText).length > 0, JSON.stringify(after.errText));
     t('D 下载阶段不弹退出提示、不关主程序（状态行无「关闭」类要求）', /关闭桌面悬浮歌词|需要退出/.test(after.status) === false, after.status);
     t('D 提供【重试】按钮（校验失败可原地续传重试）', after.retryVisible === true, JSON.stringify({ retry: after.retryVisible, status: after.status }));
-    t('D 按钮恢复为可再次点击的「立即更新」', after.btnText === '立即更新' && after.btnDisabled === false && after.btnHidden === false, JSON.stringify({ t: after.btnText, d: after.btnDisabled, h: after.btnHidden }));
+    t('D v1.8.7 失败态单主按钮：updateBtn 隐藏，retryBtn 主按钮可见且文案为【重试下载】/【继续下载】',
+      after.btnHidden === true && after.retryVisible === true && /重试下载|继续下载/.test(String(after.retryText)) && /primary/.test(String(after.retryCls)),
+      JSON.stringify({ t: after.btnText, h: after.btnHidden, retry: [after.retryVisible, after.retryText, after.retryCls] }));
     t('D 失败后进度条收起', after.progressVisible === false, 'progressVisible=' + after.progressVisible + ' text=' + after.progressText);
   }
   }

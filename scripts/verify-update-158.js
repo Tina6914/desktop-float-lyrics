@@ -557,8 +557,9 @@ function leftovers(dir) {
     t('V12 内置发布页地址取自 settings 且为 releases/latest', setSrc12.indexOf('const DEFAULT_RELEASES_PAGE_URL') >= 0
       && setSrc12.indexOf("'https://github.com/Tina6914/desktop-float-lyrics/releases/latest'") >= 0
       && setSrc12.indexOf('DEFAULT_RELEASES_PAGE_URL,') >= 0);
-    t('V12 主进程注册 update:open-releases 并调 shell.openExternal', mainSrc.indexOf("ipcMain.handle('update:open-releases'") >= 0
-      && mainSrc.indexOf('shell.openExternal(DEFAULT_RELEASES_PAGE_URL)') >= 0
+    t('V12 主进程注册 update:open-releases 并按生效源取址后调 shell.openExternal（v1.8.7 M15）', mainSrc.indexOf("ipcMain.handle('update:open-releases'") >= 0
+      && mainSrc.indexOf('shell.openExternal(pageUrl)') >= 0
+      && mainSrc.indexOf('releasesPageUrl(srcUrl, DEFAULT_RELEASES_PAGE_URL)') >= 0
       && mainSrc.indexOf('DEFAULT_RELEASES_PAGE_URL } = require') >= 0);
     t('V12 preload 暴露 update.openReleases', preSrc.indexOf('openReleases()') >= 0 && preSrc.indexOf("'update:open-releases'") >= 0);
     t('V12 更新窗有【打开发布页】按钮', updHtml.indexOf('id="openPageBtn"') >= 0 && updHtml.indexOf('打开发布页') >= 0);

@@ -7,6 +7,8 @@ const { spawn } = require('node:child_process');
 const readline = require('node:readline');
 
 const { SettingsStore, DEFAULT_RELEASES_PAGE_URL } = require('./js/settings');
+// v1.8.7 M15：发布页地址按「本次生效源」派生（更新源模块只提供纯函数）
+const releaseUrlHelper = require('./js/update-sources');
 const { LibraryIndex } = require('./js/library');
 const { PipelineManager } = require('./js/pipeline');
 const { LyricsCache } = require('./js/lyrics-cache');
@@ -1639,18 +1641,21 @@ ipcMain.on('prompt:close', () => {
     return { ok: true };
   });
 
-  // v1.5.8 修订：检查 / 下载失败时给一条能自己走通的路——打开官方发布页手动下载安装包。
+  // v1.5.8 修订：检查 / 下载失败时给一条能自己走通的路——打开发布页手动下载安装包。
   // 网络不通时用户至少知道去哪下，不会对着「连接更新源超时」卡死；地址取内置同源常量，不两处硬编码。
+  // v1.8.7 M15：地址按「本次生效源」派生——镜像竞速胜出时取它的前缀拼官方 releases/latest；其余回落官方常量。
   ipcMain.handle('update:open-releases', () => {
+    const srcUrl = String((updateTask && updateTask.info && updateTask.info.sourceUrl) || '');
+    const pageUrl = releaseUrlHelper.releasesPageUrl(srcUrl, DEFAULT_RELEASES_PAGE_URL);
     try {
-      shell.openExternal(DEFAULT_RELEASES_PAGE_URL);
-      return { ok: true, url: DEFAULT_RELEASES_PAGE_URL };
+      shell.openExternal(pageUrl);
+      return { ok: true, url: pageUrl };
     } catch (err) {
       return {
         ok: false,
         reason: 'open-external-failed',
-        message: '无法自动打开浏览器，请手动访问：' + DEFAULT_RELEASES_PAGE_URL,
-        url: DEFAULT_RELEASES_PAGE_URL,
+        message: '无法自动打开浏览器，请手动访问：' + pageUrl,
+        url: pageUrl,
       };
     }
   });

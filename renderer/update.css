@@ -156,6 +156,11 @@ body {
   overflow: hidden;
 }
 
+/* v1.8.7 M19：无更新 / 检查失败 / 升级未完成内容少，垂直居中收起整片空白 */
+.body.compact {
+  justify-content: center;
+}
+
 .status {
   font-size: 14px;
   font-weight: 600;
@@ -267,13 +272,18 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  row-gap: 6px;
   margin-top: 14px;
 }
 
+/* v1.8.7 M14：放不下时允许折行（按钮组整体靠右），不挤压、不折字 */
 .foot-right {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 10px;
+  row-gap: 8px;
 }
 
 .btn {
@@ -284,6 +294,7 @@ body {
   font-size: 13px;
   font-weight: 600;
   line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
 }

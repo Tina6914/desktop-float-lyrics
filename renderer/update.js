@@ -51,14 +51,19 @@ const STAGE_RANK = {
   preparing: 7,
 };
 
-/** 右下按钮文案集中一处，不再散落在各失败分支（v1.8.6 M16） */
+/** 右下按钮文案集中一处，不再散落在各失败分支（v1.8.6 M16；v1.8.7 M13 补主按钮文案） */
 const FOOTER_TEXT = {
   CLOSE: '关闭',
   LATER: '以后再说',
   BACKGROUND: '后台继续，稍后再看',
+  RETRY: '重试下载',
+  RESUME: '继续下载',
+  APPLY: '立即更新',
 };
 
 const els = {
+  // v1.8.7 M19：主体容器——内容少的态用它挂 compact 类垂直居中
+  body: document.querySelector('main.body'),
   closeBtn: document.getElementById('closeBtn'),
   currentVersion: document.getElementById('currentVersion'),
   modeBadge: document.getElementById('modeBadge'),
@@ -293,7 +298,9 @@ function renderSourceMeta(res) {
     }
     full = String(res.sourceUrl || '');
   } else {
-    shown = '官方服务器（GitHub Releases）';
+    // v1.8.7 M20：官方态与镜像态统一为「源名 · 域名」两段式，完整 URL 仍进 title
+    const host = hostOf(res.sourceUrl) || 'github.com';
+    shown = '官方服务器 · ' + host;
     full = String(res.sourceUrl || '');
   }
 
@@ -393,11 +400,36 @@ function downloadErrorText(res) {
   }
   return {
     status: '下载中断，已下 ' + formatSize(got) + '，可继续',
-    note: '已下载 ' + formatSize(got) + '，点【重试下载】会从断点继续，不会从头重下。',
+    note: '已下载 ' + formatSize(got) + '，点【' + FOOTER_TEXT.RESUME + '】会从断点继续，不会从头重下。',
   };
 }
 
-/* ---------------- 按钮区（v1.8.6 M16） ---------------- */
+/* ---------------- 按钮区（v1.8.6 M16 / v1.8.7 M13） ---------------- */
+
+/**
+ * v1.8.7 M13：失败态按 phase 选唯一主按钮——
+ *  - install 等不可重试 → 【立即更新】（apply 路径）
+ *  - download 且已有已下字节 → 【继续下载】（retry，断点续传）
+ *  - 其余（manifest / delta / download 无字节 / 无 phase）→ 【重试下载】（retry）
+ */
+function failedPrimary(res) {
+  const r = res || {};
+  const phase = String(r.phase || '');
+  const got = Number(r.loadedBytes) > 0 ? Number(r.loadedBytes) : 0;
+  if (phase === 'install') return { kind: 'update', text: FOOTER_TEXT.APPLY };
+  if (phase === 'download' && got > 0) return { kind: 'retry', text: FOOTER_TEXT.RESUME };
+  return { kind: 'retry', text: FOOTER_TEXT.RETRY };
+}
+
+/** 主按钮只有一个槽位（右下最右）：retryBtn 与 updateBtn 互斥显隐，类与文案一同切换 */
+function setPrimaryButton(kind, text) {
+  els.retryBtn.className = kind === 'retry' ? 'btn primary' : 'btn ghost';
+  els.updateBtn.className = kind === 'update' ? 'btn primary' : 'btn ghost';
+  els.retryBtn.hidden = kind !== 'retry';
+  els.updateBtn.hidden = kind !== 'update';
+  if (kind === 'retry') els.retryBtn.textContent = text;
+  else if (kind === 'update') els.updateBtn.textContent = text;
+}
 
 /**
  * 右下按钮显隐与文案的唯一出口：无更新 / 检查失败 / 下载失败 / 升级未完成 → 【关闭】，
@@ -414,16 +446,28 @@ function renderFooter(view) {
   if (els.copyLinkBtn) els.copyLinkBtn.hidden = view !== VIEW.FAILED;
   if (els.openInstallerBtn) els.openInstallerBtn.hidden = view !== VIEW.INTERRUPTED;
 
-  els.retryBtn.hidden = view !== VIEW.FAILED;
+  // v1.8.7 M19：内容少的三个状态把主体垂直居中，收起整片空白
+  if (els.body) {
+    els.body.classList.toggle(
+      'compact',
+      view === VIEW.UP_TO_DATE || view === VIEW.CHECK_FAILED || view === VIEW.INTERRUPTED
+    );
+  }
 
-  const showUpdate =
-    view === VIEW.HAS_UPDATE || view === VIEW.DOWNLOADING || view === VIEW.VERIFIED || view === VIEW.FAILED;
-  els.updateBtn.hidden = !showUpdate;
-  els.updateBtn.disabled = view === VIEW.DOWNLOADING;
-  if (view === VIEW.HAS_UPDATE) els.updateBtn.textContent = '立即更新';
-  else if (view === VIEW.DOWNLOADING) els.updateBtn.textContent = '下载中…';
-  else if (view === VIEW.VERIFIED) els.updateBtn.textContent = '立即升级';
-  else if (view === VIEW.FAILED) els.updateBtn.textContent = '立即更新';
+  // v1.8.7 M13：失败态只给一个主按钮；其余状态主按钮沿用【立即更新】/【下载中…】/【立即升级】
+  if (view === VIEW.FAILED) {
+    const primary = failedPrimary(lastResult);
+    setPrimaryButton(primary.kind, primary.text);
+    els.updateBtn.disabled = false;
+  } else {
+    let text = '';
+    if (view === VIEW.HAS_UPDATE) text = FOOTER_TEXT.APPLY;
+    else if (view === VIEW.DOWNLOADING) text = '下载中…';
+    else if (view === VIEW.VERIFIED) text = '立即升级';
+    const showUpdate = view === VIEW.HAS_UPDATE || view === VIEW.DOWNLOADING || view === VIEW.VERIFIED;
+    setPrimaryButton(showUpdate ? 'update' : 'none', text);
+    els.updateBtn.disabled = view === VIEW.DOWNLOADING;
+  }
 
   let laterText = '';
   if (view === VIEW.UP_TO_DATE || view === VIEW.CHECK_FAILED || view === VIEW.FAILED || view === VIEW.INTERRUPTED) {

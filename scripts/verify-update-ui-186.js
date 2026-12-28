@@ -320,9 +320,9 @@ async function runAll() {
   /* ---------------- U7：renderFooter 逐状态矩阵 ---------------- */
   const u7 = await exec(
     "(function(){var states=['up-to-date','check-failed','has-update','downloading','staging','verified','failed','interrupted','preparing','checking','idle'];" +
-      'var out={};states.forEach(function(v){renderFooter(v);out[v]={laterText:els.laterBtn.textContent,laterHidden:els.laterBtn.hidden,updateText:els.updateBtn.textContent,updateHidden:els.updateBtn.hidden,updateDisabled:els.updateBtn.disabled,openHidden:els.openPageBtn.hidden,retryHidden:els.retryBtn.hidden,copyHidden:els.copyLinkBtn.hidden,instHidden:els.openInstallerBtn.hidden};});' +
+      'var out={};states.forEach(function(v){renderFooter(v);out[v]={laterText:els.laterBtn.textContent,laterHidden:els.laterBtn.hidden,updateText:els.updateBtn.textContent,updateHidden:els.updateBtn.hidden,updateDisabled:els.updateBtn.disabled,updateCls:els.updateBtn.className,retryHidden:els.retryBtn.hidden,retryText:els.retryBtn.textContent,retryCls:els.retryBtn.className,openHidden:els.openPageBtn.hidden,copyHidden:els.copyLinkBtn.hidden,instHidden:els.openInstallerBtn.hidden};});' +
       'renderFooter(viewMode);' +
-      'return {cur:viewMode,out:out,after:{laterText:els.laterBtn.textContent,laterHidden:els.laterBtn.hidden,updateText:els.updateBtn.textContent,updateHidden:els.updateBtn.hidden}};})()'
+      'return {cur:viewMode,out:out,after:{laterText:els.laterBtn.textContent,laterHidden:els.laterBtn.hidden,updateText:els.updateBtn.textContent,updateHidden:els.updateBtn.hidden,retryHidden:els.retryBtn.hidden}};})()'
   );
   const m = u7.out;
   t('U7 无更新 / 检查失败 / 下载失败 / 升级未完成 → 文案「关闭」', ['up-to-date', 'check-failed', 'failed', 'interrupted'].every((k) => m[k].laterHidden === false && m[k].laterText === '关闭'),
@@ -336,12 +336,12 @@ async function runAll() {
     m['has-update'].updateHidden === false && m['has-update'].updateText === '立即更新' &&
       m['has-update'].laterHidden === false && m['has-update'].laterText === '以后再说',
     JSON.stringify({ upd: [m['has-update'].updateText, m['has-update'].updateHidden], later: [m['has-update'].laterText, m['has-update'].laterHidden] }));
-  t('U7 主按钮显隐与文案：has-update=立即更新 / downloading=下载中…(禁用) / verified=立即升级 / failed=立即更新 / 其余隐藏',
+  t('U7 主按钮显隐与文案：has-update=立即更新 / downloading=下载中…(禁用) / verified=立即升级 / failed=单主按钮（retryBtn【重试下载】primary、updateBtn 隐藏）/ 其余隐藏',
     m.downloading.updateHidden === false && m.downloading.updateText === '下载中…' && m.downloading.updateDisabled === true &&
       m.verified.updateHidden === false && m.verified.updateText === '立即升级' && m.verified.updateDisabled === false &&
-      m.failed.updateHidden === false && m.failed.updateText === '立即更新' &&
+      m.failed.updateHidden === true && m.failed.retryHidden === false && m.failed.retryText === '重试下载' && /primary/.test(m.failed.retryCls) &&
       ['up-to-date', 'check-failed', 'staging', 'interrupted', 'preparing', 'checking'].every((k) => m[k].updateHidden === true),
-    JSON.stringify({ dl: [m.downloading.updateText, m.downloading.updateHidden, m.downloading.updateDisabled], v: [m.verified.updateText, m.verified.updateHidden], f: [m.failed.updateText, m.failed.updateHidden], up: m['up-to-date'].updateHidden, st: m.staging.updateHidden }));
+    JSON.stringify({ dl: [m.downloading.updateText, m.downloading.updateHidden, m.downloading.updateDisabled], v: [m.verified.updateText, m.verified.updateHidden], f: [m.failed.updateText, m.failed.updateHidden, m.failed.retryText, m.failed.retryCls], up: m['up-to-date'].updateHidden, st: m.staging.updateHidden }));
   t('U7 兜底入口只给走不通的路径：【打开发布页】仅检查失败 / 下载失败 / 升级未完成',
     m['check-failed'].openHidden === false && m.failed.openHidden === false && m.interrupted.openHidden === false &&
       ['up-to-date', 'downloading', 'staging', 'verified', 'preparing', 'checking', 'idle'].every((k) => m[k].openHidden === true),

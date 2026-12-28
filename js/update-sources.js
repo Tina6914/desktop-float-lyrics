@@ -140,6 +140,20 @@ function sourceLabel(name) {
   return String(name);
 }
 
+/**
+ * v1.8.7 M15：发布页地址按「本次生效源」派生。
+ * 镜像生效时源地址形如 https://gh-proxy.com/https://github.com/…，取前缀拼官方 releases/latest；
+ * 官方源（https://github.com 在首位）或拿不到源地址时回官方地址，不拼前缀。
+ */
+function releasesPageUrl(sourceUrl, officialPageUrl) {
+  const page = String(officialPageUrl || '');
+  const src = String(sourceUrl || '');
+  const edge = 'https://github.com';
+  const idx = src.indexOf(edge);
+  if (idx > 0 && page.indexOf(edge) === 0) return src.slice(0, idx) + page;
+  return page;
+}
+
 module.exports = {
   MIRRORS,
   OFFICIAL_HOSTS,
@@ -153,4 +167,5 @@ module.exports = {
   buildManifestTargets,
   assetCandidates,
   sourceLabel,
+  releasesPageUrl,
 };

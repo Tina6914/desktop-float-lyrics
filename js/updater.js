@@ -1044,6 +1044,8 @@ class Updater {
     const manifest = res.manifest;
     // v1.6.1：留一份最近清单，供界面【复制下载链接】取当前版本的下载地址
     this.lastManifest = manifest;
+    // v1.8.7 M15：记住这份清单实际来自哪个源（镜像竞速胜出时是镜像 URL），复制链接按它拼
+    this.lastSourceUrl = manifestUrl;
     const latestVersion = String(manifest.version).trim();
     const cmp = compareVersions(latestVersion, currentVersion);
     const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
@@ -1115,7 +1117,8 @@ class Updater {
     const isPortable = kind === 'portable';
     const direct = String((isPortable ? m.portableDownloadUrl : m.downloadUrl) || '').trim();
     const ref = direct || (isPortable ? m.portablePath || m.setupPath : m.setupPath);
-    const url = resolvePackageUrl(this.resolveManifestUrl(), ref);
+    // v1.8.7 M15：按「本次生效源」拼下载地址（末次清单来自镜像时用镜像前缀），回退到配置源
+    const url = resolvePackageUrl(this.lastSourceUrl || this.resolveManifestUrl(), ref);
     return url || direct || '';
   }
 
