@@ -660,7 +660,7 @@ function promptPendingResume() {
   if (pendingPromptShown || !updater || typeof updater.findPendingResume !== 'function') return;
   let pend = null;
   try {
-    pend = updater.findPendingResume();
+    pend = updater.findPendingResume(app.getVersion());
   } catch (_) {
     pend = null;
   }
@@ -1649,7 +1649,8 @@ ipcMain.on('prompt:close', () => {
   ipcMain.handle('update:state', () => {
     if (!updater) return { ok: false, reason: 'not-ready' };
     // v1.9.0（F4）：顺带报告有没有上次退出留下的半截安装包，界面据此给续传提示
-    const pending = typeof updater.findPendingResume === 'function' ? updater.findPendingResume() : null;
+    const pending =
+      typeof updater.findPendingResume === 'function' ? updater.findPendingResume(app.getVersion()) : null;
     if (!updateTask) return { ok: true, state: 'idle', pending };
     return {
       ok: true,

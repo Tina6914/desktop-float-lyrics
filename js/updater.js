@@ -1194,7 +1194,18 @@ const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
    * v1.9.0（F4）：找 App 退出时保留下来的半截安装包（.part.json + 同名残件）。
    * 更新窗开窗据此提示「上次下载未完成，已下 XX MB」，点【继续下载】即断点续传。
    */
-  findPendingResume() {
+  findPendingResume(appVersion) {
+    const current = String(appVersion || '').trim();
+    // v1.9.2（F7）：版本比较——残件目标版本 ≤ 当前版本即视为过期
+    const cmpVer = (a, b) => {
+      const pa = String(a || '').split(/[.+-]/).map((x) => parseInt(x, 10) || 0);
+      const pb = String(b || '').split(/[.+-]/).map((x) => parseInt(x, 10) || 0);
+      for (let i = 0; i < 3; i += 1) {
+        const d = (pa[i] || 0) - (pb[i] || 0);
+        if (d !== 0) return d > 0 ? 1 : -1;
+      }
+      return 0;
+    };
     try {
       const names = fs.readdirSync(this.tempRoot);
       let best = null;
@@ -1215,14 +1226,22 @@ const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
           continue;
         }
         const total = Number(meta && meta.expectedSize) || 0;
+        const ver = String((meta && meta.version) || '');
         if (!(size > 0) || !(total > size)) continue;
+        // v1.9.2（F7）：残件版本 ≤ 当前版本 = 早已装过/过期，留着只会每次启动误报
+        // 「上次下载未完成」。连同名 sidecar 一起清掉，不再参与提示。
+        if (current && ver && cmpVer(ver, current) <= 0) {
+          this.safeRemove(file);
+          this.safeRemove(sidecar);
+          continue;
+        }
         if (!best || size > best.loaded) {
           best = {
             ok: true,
             fileName: path.basename(file),
             loaded: size,
             total,
-            version: String((meta && meta.version) || ''),
+            version: ver,
             updatedAt: Number((meta && meta.updatedAt) || 0),
             path: file,
           };
