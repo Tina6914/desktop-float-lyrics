@@ -648,6 +648,27 @@ function closeUpdateWindow() {
   }
 }
 
+/** v1.9.1（F5）：本进程是否已为「上次没下完的安装包」自动开过窗——避免反复弹 */
+let pendingPromptShown = false;
+
+/**
+ * v1.9.1（F5）：启动时若发现上次退出留下的半截安装包，直接打开更新窗。
+ * 窗内 restoreState() 会优先落到「上次下载未完成，已下 XX MB」+【继续下载】，
+ * 不用等用户自己去更新窗点【检查更新】。
+ */
+function promptPendingResume() {
+  if (pendingPromptShown || !updater || typeof updater.findPendingResume !== 'function') return;
+  let pend = null;
+  try {
+    pend = updater.findPendingResume();
+  } catch (_) {
+    pend = null;
+  }
+  if (!pend || !pend.ok || !(Number(pend.loaded) > 0)) return;
+  pendingPromptShown = true;
+  openUpdateWindow();
+}
+
 /**
  * 启动后延迟异步检查：发现新版本才弹窗，不阻塞主界面、不静默下载。
  * v1.5：设置页可关闭自动检查；配置了更新源地址则走远程清单，
@@ -1771,6 +1792,11 @@ ipcMain.on('prompt:close', () => {
 createWindow();
     createTray();
     startBridge();
+
+    // v1.9.1（F5）：上次退出时有半截安装包 → 启动即开更新窗（窗内 restoreState 落到续传态）
+    setTimeout(() => {
+      promptPendingResume();
+    }, 1200);
 
     // v1.6.0：上次点过「立即关闭并升级」的话，核实版本是否真的变了（未变则提示一次）
     setTimeout(() => {
