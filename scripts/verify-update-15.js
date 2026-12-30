@@ -421,7 +421,8 @@ function leftovers(dir) {
   }, 300);
   const aborted = await abortedP;
   t('C 取消下载返回 aborted', aborted.ok === false && aborted.reason === 'aborted', JSON.stringify({ r: aborted.reason, m: aborted.message }));
-  t('C 取消下载不保留残件', leftovers(upAbort.tempRoot).length === 0, leftovers(upAbort.tempRoot).join(','));
+  // v1.9.0（F4）：退出即取消但**保留**残件与 sidecar——下次开窗提示「上次下载未完成，已下 XX MB」
+  t('C 取消下载保留残件（v1.9.0 F4）', leftovers(upAbort.tempRoot).length === 1, leftovers(upAbort.tempRoot).join(','));
 
   const upG = makeUpdater(makeSettings({}));
   const noPath = await upG.stageRemote({ version: '9.9.9', changelog: 'x', fileSize: 10, sha256: 'y' }, urlOf('/good/version.json'), 'installer');

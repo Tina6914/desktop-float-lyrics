@@ -1055,8 +1055,12 @@ async function commitUpdate() {
 
   // v1.6.0：等助手自证启动（日志首行 helper start）。写不出来就说明脚本根本没跑——
   // 1.5.9 现场就是这样静默失败的：程序退了、版本没变、日志零行。
-  const started =
-    helper && helper.started
+  // v1.9.0（F1）：commitInstaller 会直接判失败（例如 install-dir-space）——此时没有 started，
+  // 旧写法把真实原因改写成「no-receipt」，界面只看到「安装助手没有返回启动回执」。先认 ok === false。
+  const rejected = helper && helper.ok === false ? helper : null;
+  const started = rejected
+    ? { ok: false, reason: rejected.reason || 'helper-not-started', message: rejected.message || '安装助手未能启动' }
+    : helper && helper.started
       ? await helper.started
       : { ok: false, reason: 'no-receipt', message: '安装助手没有返回启动回执' };
   if (!started.ok) {
@@ -1623,10 +1627,13 @@ ipcMain.on('prompt:close', () => {
   // v1.5.8：更新窗重开时恢复当前状态（下载期间关窗既不终止下载也不丢进度）
   ipcMain.handle('update:state', () => {
     if (!updater) return { ok: false, reason: 'not-ready' };
-    if (!updateTask) return { ok: true, state: 'idle' };
+    // v1.9.0（F4）：顺带报告有没有上次退出留下的半截安装包，界面据此给续传提示
+    const pending = typeof updater.findPendingResume === 'function' ? updater.findPendingResume() : null;
+    if (!updateTask) return { ok: true, state: 'idle', pending };
     return {
       ok: true,
       state: updateTask.state,
+      pending,
       kind: updateTask.kind,
       // v1.6.6：重开更新窗时能恢复「这次是增量还是完整包」
       updateMode: (updateTask.staged && updateTask.staged.mode) || '',

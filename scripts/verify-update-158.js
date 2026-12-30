@@ -354,7 +354,8 @@ function leftovers(dir) {
   }, 250);
   const aborted5 = await p5f;
   t('V5 用户退出 App 取消下载返回 aborted', aborted5.ok === false && aborted5.reason === 'aborted', JSON.stringify({ r: aborted5.reason, m: aborted5.message }));
-  t('V5 取消场景不保留残件', leftovers(up5f.tempRoot).length === 0, leftovers(up5f.tempRoot).join(','));
+  // v1.9.0（F4）：取消（退出 App）改为保留残件与 sidecar，供下次开窗续传
+  t('V5 取消场景保留残件（v1.9.0 F4）', leftovers(up5f.tempRoot).length === 1, leftovers(up5f.tempRoot).join(','));
   t('V5 更新窗提供重试下载按钮', updHtml.indexOf('retryBtn') >= 0 && updJs.indexOf("runDownloadPhase('retry')") >= 0);
 
   /* ===== V6 校验全通过后才弹确认 ===== */
@@ -599,7 +600,8 @@ function leftovers(dir) {
     const resetCalls = (updJs.match(/^\s*resetActions\(\);/gm) || []).length;
     // v1.6.0：新增 enterInterrupted 也要收起该区块，故赋值点为 2（resetActions + enterInterrupted），
     // 调用仍集中在 resetActions 的两处
-    t('V13 渲染层在结果态收回该区块（两处赋值、resetActions 多处调用）', hideSites === 2 && resetCalls >= 2, '赋值=' + hideSites + ' 调用=' + resetCalls);
+    // v1.9.0（F1/F4）：enterInstallDirSpace / enterResumePending 也会收起该区块，赋值点增至 3
+    t('V13 渲染层在结果态收回该区块（≥2 处赋值、resetActions 多处调用）', hideSites >= 2 && resetCalls >= 2, '赋值=' + hideSites + ' 调用=' + resetCalls);
     t('V13 其余窗口兜底未被牵连改动', otherCss.every(([, c]) => /\[hidden\]\s*\{[^}]*display\s*:\s*none/.test(c)), otherCss.filter(([, c]) => !/\[hidden\]\s*\{[^}]*display\s*:\s*none/.test(c)).map(([f]) => f).join(','));
     // v1.6.0：本版必然改动 update.js / update.html / updater / main / preload，
     // 1.5.9 的「本版仅样式改动」断言已失去适用条件，删除（保留 V13 其余结构断言）。

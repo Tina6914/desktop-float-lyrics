@@ -372,7 +372,30 @@ function renderPkgInfo(view, res) {
   }
 }
 
-/* ---------------- 失败文案（v1.8.6 M2） ---------------- */
+/* ---------------- 失败文案（v1.8.6 M2 / v1.9.0 UX） ---------------- */
+
+/**
+ * v1.9.0（UX）：主进程的失败说明里带内部 reason 码（remote-timeout / remote-dns…），直接甩给用户等于没说。
+ * 统一转人话；未知码原样保留在括号里，不丢定位信息。
+ */
+const REASON_HUMAN = {
+  'remote-timeout': '连接超时',
+  'remote-dns': '域名解析失败',
+  'remote-refused': '连接被拒绝',
+  'remote-aborted': '连接被中断',
+  'remote-network': '网络不可达',
+  'remote-http-404': '文件不存在',
+  'remote-http-403': '访问被拒绝',
+  'remote-http-5xx': '服务端错误',
+  'remote-json': '响应格式异常',
+};
+
+function humanizeReasons(text) {
+  return String(text == null ? '' : text).replace(/([A-Za-z0-9.\-]+)\((remote-[a-z0-9-]+)\)/gi, (all, host, code) => {
+    const human = REASON_HUMAN[String(code).toLowerCase()];
+    return host + '（' + (human || code) + '）';
+  });
+}
 
 /**
  * 按 phase 分派：检查阶段的失败不能套「下载不完整」，
@@ -505,7 +528,8 @@ function renderResult(res) {
     btnIntent = BTN_INTENT.RETRY;
     setStageStatus('check-failed', '检查更新失败', 'error', { force: true });
     // v1.5.8：本地源与远程源的失败原因已拆细，直接展示主进程给到的具体说明
-    showError((res && res.message) || '无法读取更新信息，请确认更新源地址或本地文件夹可用');
+    // v1.9.0（UX）：内部 reason 码转人话（remote-timeout → 连接超时），别把英文码甩给用户
+    showError(humanizeReasons((res && res.message) || '无法读取更新信息，请确认更新源地址或本地文件夹可用'));
     // v1.5.8 修订：检查失败时给一条能自己走通的路（打开发布页手动下载），不再让用户对着红字卡死
     renderFooter(VIEW.CHECK_FAILED);
     return;
@@ -667,6 +691,11 @@ function isHelperFail(reason) {
 }
 
 function enterFailed(res) {
+  // v1.9.0（F1）：安装目录含空格是「不许自动装」，不是助手没起来——文案必须说清原因与出路
+  if (res && res.reason === 'install-dir-space') {
+    enterInstallDirSpace(res);
+    return;
+  }
   if (isHelperFail(res && res.reason)) {
     enterInterrupted(res);
     return;
@@ -724,6 +753,53 @@ function enterInterrupted(res) {
       (logPath ? '\n助手日志：' + logPath + '（日志为空即说明脚本没有执行）' : '') +
       '\n点击【打开安装包】会把它放到「下载」文件夹并选中；先退出桌面悬浮歌词，再双击该文件完成安装。'
   );
+}
+
+/**
+ * v1.9.0（F1）：安装目录含空格——commitInstaller 直接拒绝自动安装（NSIS 的 /D= 不能带空格）。
+ * 这里把真实原因讲清楚，并给出唯一可行出路：手动装到不含空格的目录。
+ */
+function enterInstallDirSpace(res) {
+  setBusy(false);
+  hideProgress();
+  els.updateBox.hidden = true;
+  viewMode = VIEW.INTERRUPTED;
+  btnIntent = BTN_INTENT.RETRY;
+  setStageStatus('interrupted', '安装目录含空格，无法自动升级', 'error', { force: true });
+  renderFooter(VIEW.INTERRUPTED);
+  showError(
+    ((res && res.message) || '安装目录含空格，无法自动安装。') +
+      '\n手动安装：点【打开安装包】把它复制到「下载」文件夹，双击后把安装目录改到不含空格的路径（例如 D:\\desktop-float-lyrics）。' +
+      '\n旧版继续运行，数据不受影响。'
+  );
+}
+
+/**
+ * v1.9.0（F4）：上次退出时留下的半截安装包——开窗即提示，并保留【继续下载】入口（断点续传）。
+ */
+function enterResumePending(pend) {
+  const loaded = Number(pend && pend.loaded) || 0;
+  const total = Number(pend && pend.total) || 0;
+  pkgUseFull = /installer/i.test(String((pend && pend.fileName) || ''));
+  lastResult = Object.assign({}, lastResult || {}, {
+    phase: 'download',
+    loadedBytes: loaded,
+    size: total,
+  });
+  setBusy(false);
+  hideProgress();
+  viewMode = VIEW.FAILED;
+  btnIntent = BTN_INTENT.RETRY;
+  resetStageStatus();
+  setStageStatus('failed', '上次下载未完成，已下 ' + formatSize(loaded) + '，可继续', 'error', { force: true });
+  renderPkgInfo(VIEW.FAILED, lastResult);
+  showError(
+    '上次下载在关闭程序时被打断：已下载 ' +
+      formatSize(loaded) +
+      (total ? ' / ' + formatSize(total) : '') +
+      '。\n点【' + FOOTER_TEXT.RESUME + '】会从断点继续，不会从头重下。'
+  );
+  renderFooter(VIEW.FAILED);
 }
 
 /* ---------------- 首帧 / 检查 / 下载入口 ---------------- */
@@ -836,6 +912,11 @@ async function restoreState() {
     st = await api.state();
   } catch (_) {
     return null;
+  }
+  // v1.9.0（F4）：上次退出留下的半截安装包优先——先给「上次下载未完成，已下 XX MB，可继续」
+  if (st && st.ok && st.pending && st.pending.ok) {
+    enterResumePending(st.pending);
+    return st;
   }
   if (!st || !st.ok || st.state === 'idle') return null;
   if (st.result) lastResult = st.result;

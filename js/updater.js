@@ -803,9 +803,9 @@ const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
         clearTimers();
         try { if (req) req.destroy(); } catch (_) { /* ignore */ }
         dropPartial();
-        const aborted = !!(opts.abortBox && opts.abortBox.aborted);
-        if (!keepPartial || aborted) discardFile();
-        // 只在文件确实落盘时才回传保留件路径（HTTP 非 200 等场景根本没建过文件）
+        // v1.9.0（F4）：退出 App（aborted）也保留残件与 .part.json——下次开窗才能提示
+        // 「上次下载未完成，已下 XX MB，可继续」并断点续传。只有显式 keepPartial=false 才整件删除。
+        if (!keepPartial) discardFile();
         else if (fs.existsSync(destPath)) err.keptPath = destPath;
         err.bytes = bytes;
         err.expectedSize = expectedSize;
@@ -1161,6 +1161,77 @@ const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
     // v1.8.7 M15：按「本次生效源」拼下载地址（末次清单来自镜像时用镜像前缀），回退到配置源
     const url = resolvePackageUrl(this.lastSourceUrl || this.resolveManifestUrl(), ref);
     return url || direct || '';
+  }
+
+  /**
+   * v1.9.0（F2）：递归删目录并给足重试。Windows 上杀软/索引器偶发占用会让 rmSync 抛
+   * EBUSY/EPERM/ENOTEMPTY，单次失败不足以判定「清不掉」。
+   * @returns {boolean} 目录是否已不存在
+   */
+  removeDirHard(dir) {
+    if (!dir) return true;
+    for (let i = 0; i < 3; i += 1) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 });
+        return true;
+      } catch (_) {
+        try {
+          fs.rmdirSync(dir, { recursive: true });
+          return true;
+        } catch (__) {
+          /* 下一轮再试 */
+        }
+      }
+    }
+    try {
+      return !fs.existsSync(dir);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
+   * v1.9.0（F4）：找 App 退出时保留下来的半截安装包（.part.json + 同名残件）。
+   * 更新窗开窗据此提示「上次下载未完成，已下 XX MB」，点【继续下载】即断点续传。
+   */
+  findPendingResume() {
+    try {
+      const names = fs.readdirSync(this.tempRoot);
+      let best = null;
+      for (const n of names) {
+        if (!/\.part\.json$/i.test(n)) continue;
+        const sidecar = path.join(this.tempRoot, n);
+        let meta = null;
+        try {
+          meta = JSON.parse(fs.readFileSync(sidecar, 'utf8'));
+        } catch (_) {
+          continue;
+        }
+        const file = sidecar.slice(0, -'.part.json'.length);
+        let size = 0;
+        try {
+          size = fs.statSync(file).size;
+        } catch (_) {
+          continue;
+        }
+        const total = Number(meta && meta.expectedSize) || 0;
+        if (!(size > 0) || !(total > size)) continue;
+        if (!best || size > best.loaded) {
+          best = {
+            ok: true,
+            fileName: path.basename(file),
+            loaded: size,
+            total,
+            version: String((meta && meta.version) || ''),
+            updatedAt: Number((meta && meta.updatedAt) || 0),
+            path: file,
+          };
+        }
+      }
+      return best || { ok: false };
+    } catch (_) {
+      return { ok: false };
+    }
   }
 
   /** v1.6.1：读取断点 sidecar，判定残件能否接着下（版本与声明大小都对上才算数） */
@@ -1716,7 +1787,9 @@ const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
 
     const patch = require('./patch');
     const zip = require('./zip');
-    const stagingDir = path.join(this.tempRoot, 'dfl-pack-' + version);
+    // v1.9.0（F2）：staging 目录每次唯一——上一轮失败留下的 dfl-pack-<版本>\resources\app.asar
+    // 会让清理/解包抛 ENOTEMPTY，增量因此整段作废并回退 74.9 MB 全量（1.8.9 真机复现）。
+    const stagingDir = path.join(this.tempRoot, 'dfl-pack-' + version + '-' + Date.now().toString(36));
     const metaPath = path.join(this.tempRoot, 'pack-' + version + '.json');
     this._ensureDir(this.tempRoot);
     this.pruneStaleArtifacts();
@@ -1783,7 +1856,8 @@ const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
           for (let attempt = 1; attempt <= EXTRACT_ATTEMPTS; attempt += 1) {
             const at = Date.now();
             try {
-              fs.rmSync(stagingDir, { recursive: true, force: true });
+              // v1.9.0（F2）：唯一目录 + 带重试的递归清理（占用时可重试，不再一次性 ENOTEMPTY）
+              this.removeDirHard(stagingDir);
               fs.mkdirSync(stagingDir, { recursive: true });
               logger.write('extract-start', { attempt, bytes: buf.length });
               written = zip.extractTo(buf, stagingDir);
@@ -1808,6 +1882,8 @@ const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
             }
           }
           if (lastErr) {
+            // v1.9.0（F2）：失败即清 staging，别把残件留给下一轮（N2 就是这么攒出来的）
+            this.removeDirHard(stagingDir);
             return fallback(
               'pack-extract-failed',
               '增量包解压失败：' + (lastErr.message || String(lastErr)),

@@ -176,7 +176,11 @@ async function groupB(base) {
   const t1 = path.join(WORK, 'b1');
   const r1 = await runDelta('ok', t1, base, { presetSidecar: true });
   ok('T13 正常增量成功（mode=delta）', r1.res && r1.res.ok === true && r1.res.mode === 'delta', JSON.stringify({ ok: r1.res && r1.res.ok, mode: r1.res && r1.res.mode, reason: r1.res && r1.res.reason, message: r1.res && r1.res.message }));
-  const staging = path.join(t1, 'dfl-pack-1.8.0');
+  // v1.9.0（F2）：staging 目录改为唯一名（dfl-pack-<版本>-<时间戳>），按前缀取实际目录
+  const pickStaging = (root, ver) =>
+    fs.readdirSync(root).filter((n) => n.indexOf('dfl-pack-' + ver) === 0).map((n) => path.join(root, n))[0] ||
+    path.join(root, 'dfl-pack-' + ver);
+  const staging = pickStaging(t1, '1.8.0');
   const asar = path.join(staging, 'resources', 'app.asar');
   ok('T14 staging 已解出 app.asar（470,800 B）', fs.existsSync(asar) && fs.statSync(asar).size === 470800, fs.existsSync(asar) ? String(fs.statSync(asar).size) : 'missing');
   const planPath = path.join(t1, 'patch-plan.json');
@@ -207,14 +211,25 @@ async function groupB(base) {
   ok('T21 日志记录两次 extract-failed', failLines.length === 2, failLines.length + ' 行');
   ok('T22 日志含 code=EPERM 与 errno=-4048', /code="EPERM"/.test(t2log) && /errno="-4048"/.test(t2log));
   ok('T23 日志含回退行与 reason', /fallback reason="pack-extract-failed"/.test(t2log));
-  ok('T24 回退时 staging 无 app.asar', !fs.existsSync(path.join(t2, 'dfl-pack-1.8.0', 'resources', 'app.asar')));
+  ok(
+    'T24 回退时 staging 无 app.asar',
+    fs
+      .readdirSync(t2)
+      .filter((n) => n.indexOf('dfl-pack-1.8.0') === 0)
+      .every((n) => !fs.existsSync(path.join(t2, n, 'resources', 'app.asar')))
+  );
 
   const t3 = path.join(WORK, 'b3');
   const r3 = await runDelta('fail-first', t3, base, { extract: 'fail-first' });
   ok('T25 首次解包失败、重试成功→mode=delta', r3.res && r3.res.ok === true && r3.res.mode === 'delta', JSON.stringify({ ok: r3.res && r3.res.ok, reason: r3.res && r3.res.reason }));
   const t3log = logText(t3);
   ok('T26 重试成功日志含 extract-failed 一次 + extract-ok', (t3log.match(/extract-failed/g) || []).length === 1 && (t3log.match(/extract-ok/g) || []).length === 1);
-  ok('T27 重试成功后 app.asar 完整', fs.existsSync(path.join(t3, 'dfl-pack-1.8.0', 'resources', 'app.asar')) && fs.statSync(path.join(t3, 'dfl-pack-1.8.0', 'resources', 'app.asar')).size === 470800);
+  const t3asar = fs
+    .readdirSync(t3)
+    .filter((n) => n.indexOf('dfl-pack-1.8.0') === 0)
+    .map((n) => path.join(t3, n, 'resources', 'app.asar'))
+    .filter((p) => fs.existsSync(p));
+  ok('T27 重试成功后 app.asar 完整', t3asar.length === 1 && fs.statSync(t3asar[0]).size === 470800, String(t3asar.length));
 }
 
 function groupC() {
@@ -227,7 +242,7 @@ function groupC() {
   ok('T29 main.js 回退文案带具体原因', main.indexOf('增量更新不可用（') >= 0);
   ok('T30 renderer 使用 status.message 显示原因（v1.8.6 起走 setStageStatus）', /setStageStatus\('fallback-full', status\.message \|\| '增量更新不可用/.test(rnd));
   ok('T31 updater 三次 require delta-diag', (upd.match(/require\('\.\/delta-diag'\)/g) || []).length >= 1);
-  ok('T32 package.json 版本为 1.8.x（≥1.8.1，空版本升级后仍适用）', /^1\.8\.[1-9]\d*$/.test(pkg.version), pkg.version);
+  ok('T32 package.json 版本 ≥1.8.1（1.8.x 或 1.9.x）', /^1\.(8\.[1-9]\d*|9\.\d+)$/.test(pkg.version), pkg.version);
 }
 
 async function main() {
