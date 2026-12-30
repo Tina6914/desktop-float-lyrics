@@ -15,6 +15,9 @@ const { LyricsCache } = require('./js/lyrics-cache');
 const { Updater, UPDATE_INTENT_TTL_MS } = require('./js/updater');
 // v1.8.1：增量回退时把「为什么」带出界面，便于用户截图回传与日志对账
 const { deltaReasonText } = require('./js/delta-diag');
+// v1.9.5（F10）：装后自检要 stat 的是 `resources/app.asar` 本体——Electron 主进程的 fs 被 asar
+// 补丁接管，会把它当「目录」响应（stat 成功但 size 恒为 0），必须用 original-fs 才看得到真实字节数。
+const fsx = require('./js/fsx');
 
 process.on('uncaughtException', (err) => {
   const text = `[${new Date().toISOString()}] uncaughtException: ${err && err.stack ? err.stack : String(err)}\n`;
@@ -1336,11 +1339,14 @@ function verifyUpdateIntent() {
   const actual = String(app.getVersion() || '');
 
   const asarPath = path.join(path.dirname(app.getPath('exe')), 'resources', 'app.asar');
-  // v1.9.4（F8）：这里只挡「空壳」——stat 偶发失败（杀软/索引器占用新写的 asar）不能当成装坏，
-  // 否则版本明明已升上去还会误弹「升级未完成」。进程能起来、版本号读得到，本身就说明 asar 可加载。
+  // v1.9.4（F8）+ v1.9.5（F10）：这里只挡「空壳」。两个坑都要绕开：
+  //   ① 走 fsx（Electron 下是 original-fs）——被 asar 补丁接管的 fs 把 `app.asar` 当目录响应，
+  //      stat 成功但 size 恒为 0，于是 1.9.3/1.9.4 每次升级后都误判「装出空壳」并弹「升级未完成」；
+  //   ② stat 偶发异常（杀软/索引器占用刚写入的文件）不能当成装坏——进程能起来、版本号读得到，
+  //      本身就说明 asar 可加载。只有「stat 拿到了、且真是 0 字节」才判装坏。
   let resourcesIntact = true;
   try {
-    resourcesIntact = fs.statSync(asarPath).size > 0;
+    resourcesIntact = fsx.fs.statSync(asarPath).size > 0;
   } catch (_) {
     resourcesIntact = true;
   }
