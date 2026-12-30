@@ -211,18 +211,29 @@ function restoreInstallDir(intent) {
 function ensureInstallLocation() {
   if (!app.isPackaged || process.env.PORTABLE_EXECUTABLE_FILE) return;
   const installDir = path.dirname(app.getPath('exe'));
-  const escaped = installDir.replace(/'/g, "''");
+  const version = String(app.getVersion() || '');
+  const escapedDir = installDir.replace(/'/g, "''");
+  const escapedVer = version.replace(/'/g, "''");
   const script =
     "$keys=Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall' -ErrorAction SilentlyContinue;" +
     "foreach($k in $keys){$p=Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue;" +
     "if($p.DisplayName -like '*桌面悬浮歌词*'){Set-ItemProperty -Path $k.PSPath -Name InstallLocation -Value '" +
-    escaped +
-    "' -ErrorAction SilentlyContinue}}";
+    escapedDir +
+    "' -ErrorAction SilentlyContinue;" +
+    "if('" +
+    escapedVer +
+    "'){Set-ItemProperty -Path $k.PSPath -Name DisplayVersion -Value '" +
+    escapedVer +
+    "' -ErrorAction SilentlyContinue}}}";
   try {
+    // v1.9.4（F9）：1.9.3 里这段从没生效过——实测两处都栽了：
+    //   ① 中文走命令行参数：Node spawn 的 `-Command` 到 PowerShell 匹配不到「桌面悬浮歌词」；
+    //   ② detached:true（DETACHED_PROCESS）下 PowerShell 根本没执行（探针文件没生成）。
+    // 改为 -EncodedCommand（UTF-16LE base64，绕开命令行编码）且不再 detached，并顺带同步 DisplayVersion。
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
     require('child_process')
-      .spawn('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      .spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], {
         windowsHide: true,
-        detached: true,
         stdio: 'ignore',
       })
       .unref();
@@ -1325,11 +1336,13 @@ function verifyUpdateIntent() {
   const actual = String(app.getVersion() || '');
 
   const asarPath = path.join(path.dirname(app.getPath('exe')), 'resources', 'app.asar');
-  let resourcesIntact = false;
+  // v1.9.4（F8）：这里只挡「空壳」——stat 偶发失败（杀软/索引器占用新写的 asar）不能当成装坏，
+  // 否则版本明明已升上去还会误弹「升级未完成」。进程能起来、版本号读得到，本身就说明 asar 可加载。
+  let resourcesIntact = true;
   try {
     resourcesIntact = fs.statSync(asarPath).size > 0;
   } catch (_) {
-    resourcesIntact = false;
+    resourcesIntact = true;
   }
 
   // v1.9.3（P3）：版本对上还不算完——asar 缺失/空壳说明装坏了，同样走回滚与提示
