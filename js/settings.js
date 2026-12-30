@@ -112,8 +112,11 @@ class SettingsStore {
     try {
       const raw = fs.readFileSync(this.filePath, 'utf8');
       const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
+if (parsed && typeof parsed === 'object') {
         this.data = Object.assign({}, DEFAULTS, parsed);
+        // v1.8.8（N4）：两个已废弃的更新源死字段不再允许驻留（旧版本写进过用户配置）
+        delete this.data.updateSourceUrl;
+        delete this.data.updateSourceDir;
       }
     } catch (_) {
       this.data = Object.assign({}, DEFAULTS);
@@ -121,8 +124,11 @@ class SettingsStore {
     return this.data;
   }
 
-  save() {
+save() {
     try {
+      // v1.8.8（N4）：写盘前兜底剔除两个废弃更新源字段，避免旧字段永久驻留
+      delete this.data.updateSourceUrl;
+      delete this.data.updateSourceDir;
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
       fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2), 'utf8');
     } catch (err) {

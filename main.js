@@ -958,7 +958,8 @@ async function promptInstallCommit() {
     title: '准备安装更新',
     message: '需要关闭桌面悬浮歌词才能完成更新',
     detail:
-      '新版本 v' + String(info.latestVersion || '') + '：' + String(info.summary || '修复若干问题并优化使用体验') + '\n' +
+      // v1.8.8（N7）：版本回退修正场景（mismatch）不说「新版本」，改口「版本不一致」
+      (info.mismatch ? '版本不一致：远端 v' : '新版本 v') + String(info.latestVersion || '') + '：' + String(info.summary || '修复若干问题并优化使用体验') + '\n' +
       // v1.6.0：旧文案「立即重启」会被理解成重启电脑，实际只结束本程序，明确写清
       '安装包已下载并通过文件大小与 SHA-256 校验。点击「立即关闭并升级」只关闭桌面悬浮歌词（不重启电脑）并开始安装；\n' +
       '歌词缓存、曲库配置与全部设置都会被保留。点击「稍后再说」则继续使用当前版本，可随时再升级。',

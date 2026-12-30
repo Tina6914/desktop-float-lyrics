@@ -42,6 +42,9 @@ const FAIL_RESET_MS = 4000;
 const SEARCH_ONLY_TIMEOUT_MS = 3 * 60 * 1000;
 const FULL_TIMEOUT_MS = 30 * 60 * 1000;
 
+/** v1.8.8（N8）：pipeline.log 单文件上限，超过即轮转为 pipeline.log.1（与 delta-diag 同款） */
+const LOG_MAX_BYTES = 256 * 1024;
+
 class PipelineManager {
   /**
    * @param {object} deps
@@ -94,7 +97,17 @@ class PipelineManager {
     // 仅错误 / 告警输出到控制台，info/debug 只写日志文件，避免运行时调试噪声
     if (level === 'error') console.error('[pipeline]', message);
     else if (level === 'warn') console.warn('[pipeline]', message);
-    try {
+try {
+      // v1.8.8（N8）：与 delta-diag 同款轮转——超上限就把当前日志备份成 pipeline.log.1，再写新行
+      try {
+        const st = fs.statSync(this.logPath);
+        if (st.size > LOG_MAX_BYTES) {
+          fs.rmSync(this.logPath + '.1', { force: true });
+          fs.renameSync(this.logPath, this.logPath + '.1');
+        }
+      } catch (_) {
+        /* 文件还不存在：直接追加即可 */
+      }
       fs.appendFileSync(this.logPath, line + '\n', 'utf8');
     } catch (_) {
       /* ignore */
@@ -1001,4 +1014,4 @@ class PipelineManager {
   }
 }
 
-module.exports = { PipelineManager, STATE, STAGE_TEXT };
+module.exports = { PipelineManager, STATE, STAGE_TEXT, LOG_MAX_BYTES };

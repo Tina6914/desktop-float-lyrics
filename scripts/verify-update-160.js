@@ -83,9 +83,11 @@ function makeUpdater(spawnImpl, dirName) {
   return new Updater({ app, settings, logger, tempRoot, spawn: spawnImpl });
 }
 
+// v1.8.8（N6）：commitInstaller 现在对含空格的安装目录直接判失败（install-dir-space），
+// 本用例专测「助手启动回执 / 失败可感知」路径，故夹具安装目录改为不含空白（空格目录另由 verify-dirspace-188 覆盖）。
 const installOpts = (up) => ({
   tempPath: path.join(work, 'dfl-installer-1-floatlyrics-1.6.0-setup.exe'),
-  installDir: path.join(work, 'app dir'),
+  installDir: path.join(work, 'app-dir'),
   exeName: '桌面悬浮歌词.exe',
   pid: 12345,
   expectedVersion: '1.6.0',

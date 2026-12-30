@@ -1,3 +1,15 @@
+## v1.8.8
+
+### 🧹 发布侧与卫生：缺件不再静默发布，死配置字段随下次保存清掉，日志不再无限长
+
+- **发布侧（R13）**：`scripts/make-version-json.js` 生成清单前硬校验 `pack-<ver>.json` 与 `files-<ver>.zip` 齐备、zip 的 size/sha256 与 pack 清单逐项相等——缺件、字节不一致或解析失败即列出缺失项并中止（exit 1），不写 `version.json`；删掉「读不动就静默退回纯全量清单」的旧分支。
+- **安装目录含空格（N6）**：NSIS 的 `/D=` 不能加引号、只能放命令行最后，安装目录含空白必定装坏。`commitInstaller` 现在直接返回失败并提示「请手动双击已下载的安装包，并把安装目录改到不含空格的路径」，不写助手脚本、不拉起助手。
+- **预发布版本排序（N7）**：`parseVersion`/`compareVersions` 支持 `-alpha` < `-beta` < `-rc` < 其它后缀（字典序）< 正式版，编号按数字比（`rc.10 > rc.2`）；`notifyOnMismatch` 触发的提示改说「版本不一致，是否立即更新？」，安装确认框首句同步换词。仍不发布预发布版。
+- **死配置字段（N4）**：`settings.load()` / `save()` 剔除已废弃的 `updateSourceUrl` / `updateSourceDir`，旧用户配置下一次保存时清掉；其它键（含未知历史键）与顺序不变。
+- **日志轮转（N8）**：`pipeline.log` 超过 256 KB 轮转为 `pipeline.log.1`（与增量诊断日志同款，保留一份备份），不再无限增长。
+- **不变的部分**：更新窗口交互、下载、校验、续传、增量替换、镜像源与业务代码（歌词/缓存/曲库/识别）零改动；目录整理 W1–W4 未动，另需逐项确认。
+- **发布前验证**：新增 5 个用例 `verify-release-assets-188` 30/0、`verify-settings-migrate-188` 17/0、`verify-version-188` 30/0、`verify-dirspace-188` 16/0、`verify-pipeline-log-188` 14/0；回归 node 组 17 脚本 + Electron 组 7 用例全绿（158 154/0、160 34/0、ui-186 63/0、ui-15 33/34/25/22）；两处测试适配：158 V10 改为「pipeline.js 仅允许 N8 轮转」受限断言 + 放行 .docx 物料并剥离 porcelain 引号；160 夹具目录 `app dir` → `app-dir`。
+
 ## v1.8.7
 
 ### 🧭 更新窗交互与布局：失败只给一个按钮，空白收进居中，兜底链接跟着生效源走

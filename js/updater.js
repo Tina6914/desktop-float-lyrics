@@ -39,27 +39,64 @@ const updateSources = require('./update-sources');
 const EXTRACT_ATTEMPTS = 2;
 const EXTRACT_RETRY_DELAY_MS = 250;
 
-/** 版本号解析：允许前缀 v/V，忽略非数字段 */
+/**
+ * 版本号解析：允许前缀 v/V；主段取数字段，`-` 之后视为预发布后缀。
+ * v1.8.8（N7）：返回 { nums: [主段数字], pre: ['rc', 1] | null }；
+ * 例：'1.8.8-rc.1' → { nums: [1,8,8], pre: ['rc', 1] }；'1.8.8' → { nums: [1,8,8], pre: null }。
+ */
 function parseVersion(value) {
-  return String(value == null ? '' : value)
-    .trim()
-    .replace(/^[vV]/, '')
-    .split('.')
-    .map((seg) => parseInt(seg, 10) || 0);
+  const raw = String(value == null ? '' : value).trim().replace(/^[vV]/, '');
+  const dash = raw.indexOf('-');
+  const main = dash >= 0 ? raw.slice(0, dash) : raw;
+  const preRaw = dash >= 0 ? raw.slice(dash + 1).trim() : '';
+  const nums = main.split('.').map((seg) => parseInt(seg, 10) || 0);
+  if (!preRaw) return { nums, pre: null };
+  const pre = preRaw.split('.').map((seg) => String(seg).trim());
+  return { nums, pre };
 }
 
-/** 语义化版本比较：a>b 返回 1，a<b 返回 -1，相等返回 0 */
+/** 预发布后缀的排序序位：alpha < beta < rc < 其它未知后缀 < 无后缀（正式版） */
+const PRE_RANK = { alpha: 1, beta: 2, rc: 3 };
+
+/** 预发布后缀比较（两个都是非 null 的 pre 数组）：返回 1 / -1 / 0 */
+function comparePre(a, b) {
+  const ra = Object.prototype.hasOwnProperty.call(PRE_RANK, a[0]) ? PRE_RANK[a[0]] : 4;
+  const rb = Object.prototype.hasOwnProperty.call(PRE_RANK, b[0]) ? PRE_RANK[b[0]] : 4;
+  if (ra !== rb) return ra > rb ? 1 : -1;
+  if (ra === 4 && a[0] !== b[0]) return a[0] > b[0] ? 1 : -1;
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const x = a[i] == null ? 0 : a[i];
+    const y = b[i] == null ? 0 : b[i];
+    const nx = Number(x);
+    const ny = Number(y);
+    if (!Number.isNaN(nx) && !Number.isNaN(ny)) {
+      if (nx !== ny) return nx > ny ? 1 : -1;
+    } else {
+      const sx = String(x);
+      const sy = String(y);
+      if (sx !== sy) return sx > sy ? 1 : -1;
+    }
+  }
+  return 0;
+}
+
+/** 语义化版本比较：a>b 返回 1，a<b 返回 -1，相等返回 0；支持 -alpha/-beta/-rc 预发布后缀 */
 function compareVersions(a, b) {
   const pa = parseVersion(a);
   const pb = parseVersion(b);
-  const len = Math.max(pa.length, pb.length);
+  const len = Math.max(pa.nums.length, pb.nums.length);
   for (let i = 0; i < len; i++) {
-    const x = pa[i] || 0;
-    const y = pb[i] || 0;
+    const x = pa.nums[i] || 0;
+    const y = pb.nums[i] || 0;
     if (x > y) return 1;
     if (x < y) return -1;
   }
-  return 0;
+  // 主段相等：无后缀（正式版）> 有后缀（预发布）；都有后缀按前缀序位与数字比较
+  if (!pa.pre && !pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  return comparePre(pa.pre, pb.pre);
 }
 
 /** 判断是否为绝对路径（含 Windows 盘符与 UNC 共享路径） */
@@ -501,9 +538,11 @@ class Updater {
     const cmp = compareVersions(latestVersion, currentVersion);
     // notifyOnMismatch 为清单可选字段（缺省 false）：置 true 时只要版本不相等即提示，
     // 用于版本号序列需要回退修正的发布场景；不带该字段的旧清单行为完全不变。
-    const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
+const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
+    // v1.8.8（N7）：notifyOnMismatch 触发的提示属「版本不一致」语义（远端未必更高），界面据此换文案
+    const mismatch = manifest.notifyOnMismatch === true && cmp !== 0;
 
-    const info = Object.assign({ ok: true, hasUpdate }, base, {
+    const info = Object.assign({ ok: true, hasUpdate, mismatch }, base, {
       latestVersion,
       summary: pickSummary(manifest),
       changelog: String(manifest.changelog || ''),
@@ -1049,7 +1088,9 @@ class Updater {
     const latestVersion = String(manifest.version).trim();
     const cmp = compareVersions(latestVersion, currentVersion);
     const hasUpdate = cmp > 0 || (manifest.notifyOnMismatch === true && cmp !== 0);
-    const info = Object.assign({ ok: true, hasUpdate }, base, {
+    // v1.8.8（N7）：notifyOnMismatch 触发的提示属「版本不一致」语义，界面据此换文案
+    const mismatch = manifest.notifyOnMismatch === true && cmp !== 0;
+    const info = Object.assign({ ok: true, hasUpdate, mismatch }, base, {
       latestVersion,
       summary: pickSummary(manifest),
       changelog: String(manifest.changelog || ''),
@@ -1887,6 +1928,19 @@ class Updater {
    */
 commitInstaller(opts) {
     const { tempPath, installDir, exeName, pid, expectedVersion } = opts;
+    // v1.8.8（N6）：NSIS 的 /D= 参数不能加引号、只能放命令行最后，安装目录含空白字符必然解析失败。
+    // 与其让助手脚本静默装坏，不如在这里直接判失败，并提示用户手动运行安装包、改到不含空格的目录。
+    const dirStr = String(installDir || '').trim();
+    if (!dirStr || /\s/.test(dirStr)) {
+      return {
+        ok: false,
+        reason: 'install-dir-space',
+        message:
+          '安装目录' +
+          (dirStr ? '含空格（' + dirStr + '）' : '未配置') +
+          '，无法自动安装：请手动双击已下载的安装包，并把安装目录改到不含空格的路径（例如 D:\\desktop-float-lyrics）',
+      };
+    }
     const helperPath = path.join(this.tempRoot, `dfl-install-${Date.now()}.ps1`);
     const targetExe = path.join(installDir, exeName);
     const logPath = path.join(this.tempRoot, 'dfl-update.log');

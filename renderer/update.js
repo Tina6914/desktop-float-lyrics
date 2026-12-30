@@ -535,7 +535,8 @@ function renderResult(res) {
   if (els.logDetails) els.logDetails.open = false;
 
   renderPkgInfo(VIEW.HAS_UPDATE, res);
-  setStageStatus('has-update', '发现新版本，是否立即更新？', 'has-update', { force: true });
+  // v1.8.8（N7）：notifyOnMismatch 触发的提示改说「版本不一致」，不与「新版本」混词
+  setStageStatus('has-update', res.mismatch ? '版本不一致，是否立即更新？' : '发现新版本，是否立即更新？', 'has-update', { force: true });
   renderFooter(VIEW.HAS_UPDATE);
 }
 

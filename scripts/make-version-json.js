@@ -167,29 +167,58 @@ function main() {
     }
   }
 
-// v1.6.6：并入增量更新字段。这些对旧客户端是未知键（REQUIRED_FIELDS 只校验五项，多余键被忽略），
-  // 新客户端据此判断能否走增量；没有 pack 文件时字段整体缺失，行为与 v1.6.5 完全一致。
+// v1.8.8（R13）：发布资产硬校验——pack-<ver>.json 与 files-<ver>.zip 必须齐备且字节一致。
+  // 缺一 / 不一致 / 读了报错 → 打印缺失项并 exit 1，绝不写 version.json，也不再静默退回纯全量清单。
   const packPath = args.packFile ? path.resolve(args.packFile) : path.join(dir, `pack-${version}.json`);
-  if (fs.existsSync(packPath)) {
+  const missing = [];
+  let pack = null;
+  if (!fs.existsSync(packPath)) {
+    missing.push(`pack 清单缺失：${path.basename(packPath)}`);
+  } else {
     try {
-      const pack = JSON.parse(fs.readFileSync(packPath, 'utf8').replace(/^\uFEFF/, ''));
-      if (pack && pack.pack && pack.pack.name) {
-        manifest.packPath = pack.pack.name;
-        manifest.packSize = Number(pack.pack.size) || 0;
-        manifest.packSha256 = String(pack.pack.sha256 || '');
-        if (args.packDownloadUrl) manifest.packDownloadUrl = args.packDownloadUrl;
-        if (pack.runtimeBase) manifest.runtimeBase = String(pack.runtimeBase);
-        manifest.fullOnly = !!pack.fullOnly;
-        if (args.deltaFrom) manifest.deltaFrom = String(args.deltaFrom);
-        console.log(
-          `[make-version-json] 已并入增量字段：${pack.pack.name}（${manifest.packSize} B），fullOnly=${manifest.fullOnly}`
-        );
+      pack = JSON.parse(fs.readFileSync(packPath, 'utf8').replace(/^\uFEFF/, ''));
+      if (!pack || !pack.pack || !pack.pack.name) {
+        missing.push(`pack 清单字段不完整（缺 pack.name/size/sha256）：${path.basename(packPath)}`);
       }
     } catch (err) {
-      // 读不动就退回纯全量清单：宁可不增量，也不能让清单缺必填项
-      console.warn(`[make-version-json] 增量清单读取失败（改为纯全量清单）：${err.message}`);
+      missing.push(`pack 清单无法解析：${path.basename(packPath)}（${err.message}）`);
+      pack = null;
     }
   }
+  if (pack && pack.pack && pack.pack.name) {
+    const zipPath = path.join(dir, String(pack.pack.name));
+    if (!fs.existsSync(zipPath)) {
+      missing.push(`增量包缺失：${String(pack.pack.name)}`);
+    } else {
+      const zipSize = fs.statSync(zipPath).size;
+      const zipSha = sha256File(zipPath);
+      const wantSize = Number(pack.pack.size);
+      const wantSha = String(pack.pack.sha256 || '');
+      if (zipSize !== wantSize || zipSha !== wantSha) {
+        missing.push(
+          `增量包与 pack 清单不一致：${pack.pack.name}（磁盘 ${zipSize} B / ${zipSha.slice(0, 12)}…，清单 ${wantSize || '缺'} B / ${(wantSha || '缺').slice(0, 12)}…）`
+        );
+      }
+    }
+  }
+  if (missing.length) {
+    console.error('[make-version-json] 发布资产不齐，已中止（未写 version.json）：');
+    for (const item of missing) console.error('  - ' + item);
+    process.exit(1);
+  }
+
+  // v1.6.6：并入增量更新字段。这些对旧客户端是未知键（REQUIRED_FIELDS 只校验五项，多余键被忽略），
+  // 新客户端据此判断能否走增量。v1.8.8（R13）起 pack 三件已在上方硬校验通过，无静默回退分支。
+  manifest.packPath = pack.pack.name;
+  manifest.packSize = Number(pack.pack.size) || 0;
+  manifest.packSha256 = String(pack.pack.sha256 || '');
+  if (args.packDownloadUrl) manifest.packDownloadUrl = args.packDownloadUrl;
+  if (pack.runtimeBase) manifest.runtimeBase = String(pack.runtimeBase);
+  manifest.fullOnly = !!pack.fullOnly;
+  if (args.deltaFrom) manifest.deltaFrom = String(args.deltaFrom);
+  console.log(
+    `[make-version-json] 已并入增量字段：${pack.pack.name}（${manifest.packSize} B），fullOnly=${manifest.fullOnly}`
+  );
 
   const outPath = path.join(dir, 'version.json');
   fs.writeFileSync(outPath, JSON.stringify(manifest, null, 2), 'utf8');

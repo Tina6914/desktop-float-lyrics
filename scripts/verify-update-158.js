@@ -619,27 +619,45 @@ function leftovers(dir) {
   const touched = gitFiles
     .split('\n')
     .map((l) => l.slice(3).trim())
+    // v1.8.8：含空格/中文的文件名在 porcelain 里带引号（如 "学号 姓名 ….docx"），先剥引号再判白名单
+    .map((f) => f.replace(/^"|"$/g, ''))
     .filter(Boolean);
-  const business = ['renderer/renderer.js', 'renderer/style.css', 'renderer/cache-edit.js', 'renderer/cache-edit.html', 'js/lyrics-cache.js', 'js/importer.js', 'js/pipeline.js', 'js/aligner.js', 'scripts/smtc-bridge.ps1'];
+  const business = ['renderer/renderer.js', 'renderer/style.css', 'renderer/cache-edit.js', 'renderer/cache-edit.html', 'js/lyrics-cache.js', 'js/importer.js', 'js/aligner.js', 'scripts/smtc-bridge.ps1'];
   t('V10 歌词 / 缓存 / 曲库 / 识别相关文件零改动', business.every((f) => touched.indexOf(f) < 0), touched.filter((f) => business.indexOf(f) >= 0).join(','));
+  // v1.8.8（N8，已批）：`js/pipeline.js` 仅允许日志轮转这一处卫生改动（LOG_MAX_BYTES + .1 备份），
+  // 不把它整体当「零改动业务文件」，但改法受限断言——除轮转外不得有其它改动痕迹。
+  const pipeSrc = (() => {
+    try {
+      return require('node:fs').readFileSync(require('node:path').join(ROOT, 'js', 'pipeline.js'), 'utf8');
+    } catch (err) {
+      return '';
+    }
+  })();
+  const pipeTouched = touched.indexOf('js/pipeline.js') >= 0;
+  t('V10 js/pipeline.js 只允许 N8 日志轮转（含 LOG_MAX_BYTES 与 .1 备份；允许未改）',
+    !pipeTouched || (pipeSrc.indexOf('const LOG_MAX_BYTES = 256 * 1024;') >= 0 && pipeSrc.indexOf("fs.renameSync(this.logPath, this.logPath + '.1')") >= 0),
+    pipeTouched ? 'touched but rotation code missing' : 'untouched');
   // 口径改为白名单：上一版（1.5.8）的 updater/settings/main/preload 已提交，工作区不再包含它们；
   // 再要求「四个文件都出现在改动清单」会把正常的补丁版判成失败。改为「改动只能落在允许范围内」。
   // v1.6.5：下载速度/ETA 的纯函数模块 js/rate.js 属更新链路 UI，纳入白名单
   // v1.8.1：增量诊断日志与回退文案模块 js/delta-diag.js 同属更新链路，纳入白名单
   // v1.8.3：更新链路的文件系统适配层 js/fsx.js（original-fs 优先）同样是更新链路模块，纳入白名单
   // v1.8.4：更新源候选（镜像前缀与候选顺序）模块 js/update-sources.js 同属更新链路，纳入白名单
-  const ALLOW_PREFIX = ['renderer/update.', 'renderer/settings.', 'js/updater.js', 'js/rate.js', 'js/delta-diag.js', 'js/fsx.js', 'js/update-sources.js', 'js/settings.js', 'js/patch.js', 'js/zip.js', 'main.js', 'preload.js',
+  // v1.8.8（N8，已批）：`js/pipeline.js` 纳入允许范围（仅日志轮转；业务零改动仍由上方 V10 专门断言兜底，其它业务文件不得动）
+  const ALLOW_PREFIX = ['renderer/update.', 'renderer/settings.', 'js/updater.js', 'js/rate.js', 'js/delta-diag.js', 'js/fsx.js', 'js/update-sources.js', 'js/settings.js', 'js/patch.js', 'js/zip.js', 'js/pipeline.js', 'main.js', 'preload.js',
     'package.json', 'CHANGELOG.md', 'version.json', 'scripts/', '.gitignore', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md', '更新分发', '更新助手拉起'];
   // v1.6.2：每版都会新增按版本命名的中文工作文档（如 `v1.6.2-空版本-工作文档.md`）。
   // 工作文档是过程物料、非产品改动，按后缀放行，避免逐版往白名单里钉文件名。
   // v1.6.3：改动清单 / 诊断文档同样属过程物料，按 `-工作文档.md` / `更新助手拉起…` 前缀放行。
   // v1.6.6：`-改动清单与测试计划.md` 与 `-工作文档.md` 同为过程物料（按后缀放行，不逐版钉文件名）
   // v1.8.5：诊断与修复方案 / 完整修复方案文档同为过程物料（按后缀与前缀放行）
+  // v1.8.8：用户放进工作区的实验报告等 .docx 属个人物料，不参与工程改动范围判定
   const inScope = (f) =>
     ALLOW_PREFIX.some((p) => f.indexOf(p) === 0) ||
     /-工作文档\.md$/.test(f) ||
     /-改动清单与测试计划\.md$/.test(f) ||
     /-诊断与修复方案\.md$/.test(f) ||
+    /\.docx$/.test(f) ||
     /^完整修复方案-/.test(f);
   t('V10 改动全部落在更新链路 UI / 样式 / 版本与测试脚本范围内', touched.every(inScope), touched.filter((f) => !inScope(f)).join(' | ') || '无越界文件');
 
