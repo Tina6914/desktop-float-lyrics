@@ -130,6 +130,107 @@ function sendNotice(notice) {
   }
 }
 
+/* -------- v1.9.3（F6/P1/P2/P3）：自动检查兜底、升级备份回滚、安装后自检、安装位置回填 -------- */
+
+/** v1.9.3（F6）：启动自动检查失败只轻提示一次——网络抖动不该让用户以为「本来就没更新」 */
+let autoCheckFailureNotified = false;
+const AUTO_CHECK_REASON_HUMAN = {
+  'remote-timeout': '连接超时',
+  'remote-dns': '域名解析失败',
+  'remote-refused': '连接被拒绝',
+  'remote-aborted': '连接被中断',
+  'remote-network': '网络不可达',
+  'remote-json': '更新清单格式异常',
+  'remote-http-404': '更新清单不存在',
+};
+
+function notifyAutoCheckFailed(reason) {
+  if (autoCheckFailureNotified) return;
+  autoCheckFailureNotified = true;
+  const code = String(reason || '').trim();
+  const why = AUTO_CHECK_REASON_HUMAN[code] || (code || '网络异常');
+  sendNotice({ kind: 'warn', text: '自动检查更新没成功（' + why + '），可在更新窗手动点【检查更新】' });
+}
+
+/** v1.9.3（P1）：升级前把当前安装目录整份备份；失败可回滚。旧版 NSIS 会先卸载清空目录。 */
+function backupInstallDir(installDir) {
+  const root = (updater && updater.tempRoot) || app.getPath('temp');
+  const dest = path.join(root, 'dfl-backup-' + normalizeVersionText(app.getVersion()) + '-' + Date.now());
+  fs.mkdirSync(dest, { recursive: true });
+  fs.cpSync(installDir, dest, { recursive: true, force: true });
+  pruneInstallBackups(root, dest);
+  return dest;
+}
+
+/** 只保留最新一份备份，避免每次升级在临时目录堆 270 MB */
+function pruneInstallBackups(root, keep) {
+  try {
+    for (const n of fs.readdirSync(root)) {
+      if (n.indexOf('dfl-backup-') !== 0) continue;
+      const p = path.join(root, n);
+      if (p === keep) continue;
+      try {
+        fs.rmSync(p, { recursive: true, force: true });
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function cleanupInstallBackup(intent) {
+  const backup = String((intent && intent.backupPath) || '');
+  if (!backup) return;
+  try {
+    fs.rmSync(backup, { recursive: true, force: true });
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+/** v1.9.3（P1）：把备份盖回安装目录（只补文件，不删用户后来新增的东西） */
+function restoreInstallDir(intent) {
+  const backup = String((intent && intent.backupPath) || '');
+  const installDir = String((intent && intent.installDir) || '');
+  if (!backup || !installDir) return { ok: false, reason: 'no-backup' };
+  try {
+    if (!fs.existsSync(backup)) return { ok: false, reason: 'backup-missing' };
+    fs.cpSync(backup, installDir, { recursive: true, force: true });
+    return { ok: true, backup };
+  } catch (err) {
+    return { ok: false, reason: 'restore-failed', message: (err && err.message) || String(err) };
+  }
+}
+
+/**
+ * v1.9.3（P2）：安装版启动时补写注册表 InstallLocation——安装器不写这项时，
+ * 「应用和功能」里查不到安装位置。幂等、失败静默，便携版不写。
+ */
+function ensureInstallLocation() {
+  if (!app.isPackaged || process.env.PORTABLE_EXECUTABLE_FILE) return;
+  const installDir = path.dirname(app.getPath('exe'));
+  const escaped = installDir.replace(/'/g, "''");
+  const script =
+    "$keys=Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall' -ErrorAction SilentlyContinue;" +
+    "foreach($k in $keys){$p=Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue;" +
+    "if($p.DisplayName -like '*桌面悬浮歌词*'){Set-ItemProperty -Path $k.PSPath -Name InstallLocation -Value '" +
+    escaped +
+    "' -ErrorAction SilentlyContinue}}";
+  try {
+    require('child_process')
+      .spawn('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+        windowsHide: true,
+        detached: true,
+        stdio: 'ignore',
+      })
+      .unref();
+  } catch (_) {
+    /* 写不进去不影响使用 */
+  }
+}
+
 /* ---------------- SMTC 桥接子进程 ---------------- */
 
 function resolveBridgeScript() {
@@ -684,14 +785,18 @@ function autoCheckForUpdate() {
         .then(() => updater.checkRemote(manifestUrl))
         .then((info) => {
           if (info && info.ok && info.hasUpdate) openUpdateWindow();
+          // v1.9.3（F6）：静默失败会让用户以为「没有新版本」，给一次轻提示
+          else if (!info || !info.ok) notifyAutoCheckFailed(info && info.reason);
         })
         .catch((err) => {
           console.error('[update] 自动检查更新失败:', err && err.message);
+          notifyAutoCheckFailed(err && err.code);
         });
       return;
     }
   } catch (err) {
     console.error('[update] 自动检查更新失败:', err && err.message);
+    notifyAutoCheckFailed(err && err.code);
     return;
   }
   let info;
@@ -1027,6 +1132,16 @@ async function commitUpdate() {
   const installDir = path.dirname(portable ? originalExe : app.getPath('exe'));
   const installerPath = String(staged.tempPath || '');
 
+  // v1.9.3（P1）：安装版升级前整份备份当前安装目录（NSIS 会先静默卸载旧版）；便携版只换 exe，不需要
+  let backupPath = '';
+  if (!portable) {
+    try {
+      backupPath = backupInstallDir(installDir);
+    } catch (_) {
+      backupPath = '';
+    }
+  }
+
   try {
     if (settings) settings.save();
   } catch (_) {
@@ -1095,6 +1210,7 @@ async function commitUpdate() {
       installerPath,
       logPath: (helper && helper.logPath) || '',
       installDir,
+      backupPath,
       mode: (staged && staged.mode) || kind,
     });
   } catch (_) {
@@ -1208,9 +1324,19 @@ function verifyUpdateIntent() {
   const expected = String(intent.expectedVersion || '');
   const actual = String(app.getVersion() || '');
 
-  if (normalizeVersionText(actual) === normalizeVersionText(expected)) {
+  const asarPath = path.join(path.dirname(app.getPath('exe')), 'resources', 'app.asar');
+  let resourcesIntact = false;
+  try {
+    resourcesIntact = fs.statSync(asarPath).size > 0;
+  } catch (_) {
+    resourcesIntact = false;
+  }
+
+  // v1.9.3（P3）：版本对上还不算完——asar 缺失/空壳说明装坏了，同样走回滚与提示
+  if (normalizeVersionText(actual) === normalizeVersionText(expected) && resourcesIntact) {
     updater.clearUpdateIntent();
     removeDownloadedInstallerCopy(intent);
+    cleanupInstallBackup(intent);
     return { ok: true, verified: true, expected, actual };
   }
 
@@ -1230,8 +1356,15 @@ function verifyUpdateIntent() {
   }
 
   const installer = String(intent.installerPath || '');
+  // v1.9.3（P1）：装失败/装坏时先从升级前备份回滚，再提示，旧版仍可用
+  const rollback = restoreInstallDir(intent);
   const detail =
     '期望版本 v' + expected + ' 没有生效，当前仍是 v' + actual + '。\n' +
+    (rollback.ok
+      ? '已用升级前备份回滚（' + rollback.backup + '）。\n'
+      : rollback.reason === 'no-backup' || rollback.reason === 'backup-missing'
+        ? '未找到可用备份，可手动重装。\n'
+        : '备份回滚失败：' + (rollback.message || rollback.reason) + '。\n') +
     (installer ? '安装包已通过校验并保留：' + installer + '\n' : '') +
     '点击【打开安装包】会把它放到「下载」文件夹并选中，退出本程序后双击即可完成安装。';
   setTimeout(() => {
@@ -1803,6 +1936,11 @@ createWindow();
     setTimeout(() => {
       verifyUpdateIntent();
     }, 2000);
+
+// v1.9.3（P2）：安装版启动时补写注册表 InstallLocation（幂等、静默、便携版跳过）
+    setTimeout(() => {
+      ensureInstallLocation();
+    }, 1500);
 
     // v1.2：启动后延迟、异步检查更新（不阻塞主界面；不静默下载、不静默安装）
     setTimeout(() => {

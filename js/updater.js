@@ -2282,6 +2282,20 @@ const helper = this.spawnHelper(helperPath, logPath);
       'try { $exeVer = [string]((Get-Item -LiteralPath $target).VersionInfo.FileVersion) } catch { }',
       'Add-Content -LiteralPath $log -Value "$([datetime]::Now) patch done version=$manifestVer exe=$exeVer expected=$expected" -Encoding UTF8',
       'if ((Norm-Ver $manifestVer) -ne (Norm-Ver $expected)) { Rollback; Start-Process -FilePath $target; exit 4 }',
+      // 6.5) v1.9.3（P2 补充）：增量补丁不跑安装器，卸载项不会自己更新——这里同步
+      //      DisplayVersion 与 InstallLocation，避免「程序已是新版本、卸载项还写旧版本」
+      'try {',
+      "  $unKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall'",
+      '  $targetDir = Split-Path -Parent $target',
+      '  foreach ($k in (Get-ChildItem $unKey -ErrorAction SilentlyContinue)) {',
+      '    $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue',
+      "    if ($p.DisplayName -like '*桌面悬浮歌词*') {",
+      '      if ($manifestVer) { Set-ItemProperty -Path $k.PSPath -Name DisplayVersion -Value $manifestVer -ErrorAction SilentlyContinue }',
+      '      if ($targetDir) { Set-ItemProperty -Path $k.PSPath -Name InstallLocation -Value $targetDir -ErrorAction SilentlyContinue }',
+      '      Add-Content -LiteralPath $log -Value "$([datetime]::Now) registry sync version=$manifestVer dir=$targetDir" -Encoding UTF8',
+      '    }',
+      '  }',
+      '} catch { }',
       // 7) 启动新版并清理备份（成功才清；失败路径的备份留给用户/日志定位）
       'Start-Process -FilePath $target',
       'Remove-Item -LiteralPath $plan.backupDir -Recurse -Force -ErrorAction SilentlyContinue',
