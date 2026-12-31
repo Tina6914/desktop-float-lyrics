@@ -2566,7 +2566,13 @@ function psQuote(value) {
  * `Wait-Process -Timeout 30`（被动等待，主进程异常退出或子进程残留时直接超时放行）。
  *
  * 现逻辑：等待本进程 → 按 PID 与按 exe 名强制结束 → 结束仍挂着安装目录文件的 python
- * 识别子进程 → 轮询目标 exe 是否可写（最多 12 秒）→ 仍占用则写日志并 exit 3（旧版继续可用）。
+ * 识别子进程 → 轮询目标 exe 是否可写 → 仍占用则写日志并 exit 3（旧版继续可用）。
+ *
+ * v1.9.8（F13）：1.9.6→1.9.7 之前那次真机失败（11:22:22 `still locked` → exit 3）说明原来的
+ * 「15 秒等待 + 24×500ms（12 秒）轮询」不够——实测锁释放慢于 27 秒，且旧日志只有一句 still locked，
+ * 锁源只能事后猜。现在：等待 30 秒、轮询扩到 120×500ms（60 秒），每 4 秒记一次占用者
+ * （Get-LockHolders，只读，拿不到 ExecutablePath 就跳过）并顺手清掉仍常驻在安装目录下的进程，
+ * 成功也落一行 `unlock ok after Xs`，便于下次直接看出等了多久。
  * 前置条件：调用方脚本里已定义 $mainPid / $installDir / $log，并把本进程 PID 传入。
  *
  * @param {string} targetVar 目标 exe 的 PowerShell 变量表达式（如 '$target'）
@@ -2578,8 +2584,21 @@ function buildUnlockBlock(targetVar, logVar) {
     'function Test-FileLocked($p) {',
     "  try { $s = [System.IO.File]::Open($p, 'Open', 'ReadWrite', 'None'); $s.Close(); $s.Dispose(); return $false } catch { return $true }",
     '}',
+    // v1.9.8（F13）：只读地列出「谁在锁安装目录」——ExecutablePath 拿不到（跨权限）就跳过，
+    // 不因取证失败影响解锁主流程。反斜杠用 [char]92 拼，避免引号转义埋坑。
+    'function Get-LockHolders($dir) {',
+    '  $out = @()',
+    '  try {',
+    '    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {',
+    '      $pth = $null',
+    '      try { $pth = $_.ExecutablePath } catch {}',
+    "      if ($pth -and $dir -and ($pth.StartsWith($dir + [string][char]92))) { $out += ($_.ProcessId.ToString() + ':' + $_.Name) }",
+    '    }',
+    '  } catch {}',
+    "  return ($out -join ' / ')",
+    '}',
     'if ($mainPid -gt 0) {',
-    '  try { Wait-Process -Id $mainPid -Timeout 15 } catch {}',
+    '  try { Wait-Process -Id $mainPid -Timeout 30 } catch {}',
     '  try { Stop-Process -Id $mainPid -Force -ErrorAction SilentlyContinue } catch {}',
     '}',
     '$exeName = [System.IO.Path]::GetFileNameWithoutExtension(' + targetVar + ')',
@@ -2593,12 +2612,29 @@ function buildUnlockBlock(targetVar, logVar) {
     '  }',
     '} catch {}',
     '$unlocked = $false',
-    'for ($i = 0; $i -lt 24; $i++) {',
+    'for ($i = 0; $i -lt 120; $i++) {',
     '  if (-not (Test-FileLocked ' + targetVar + ')) { $unlocked = $true; break }',
+    // 每 4 秒取证一次 + 补刀：常驻安装目录里的残留进程（含识别子进程的孙子进程）仍会咬住 exe
+    '  if (($i % 8) -eq 0) {',
+    '    $holders = Get-LockHolders $installDir',
+    '    if ($holders) { Add-Content -LiteralPath ' + logVar + ' -Value "$([datetime]::Now) waiting lock holders=$holders" -Encoding UTF8 }',
+    '    try {',
+    '      Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {',
+    '        $pth = $null',
+    '        try { $pth = $_.ExecutablePath } catch {}',
+    '        if ($pth -and $installDir -and ($pth.StartsWith($installDir + [string][char]92)) -and ($_.ProcessId -ne $PID)) {',
+    '          Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue',
+    '        }',
+    '      }',
+    '    } catch {}',
+    '  }',
     '  Start-Sleep -Milliseconds 500',
     '}',
+    'if ($unlocked) {',
+    '  Add-Content -LiteralPath ' + logVar + ' -Value "$([datetime]::Now) unlock ok after $(0.5 * $i)s" -Encoding UTF8',
+    '}',
     'if (-not $unlocked) {',
-    '  Add-Content -LiteralPath ' + logVar + ' -Value "$([datetime]::Now) still locked: ' + targetVar + '" -Encoding UTF8',
+    '  Add-Content -LiteralPath ' + logVar + ' -Value "$([datetime]::Now) still locked: ' + targetVar + ' holders=$(Get-LockHolders $installDir)" -Encoding UTF8',
     '  exit 3',
     '}',
   ];

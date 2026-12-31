@@ -446,7 +446,8 @@ function leftovers(dir) {
   // v1.6.6：引用点由两处增至三处（安装版 / 便携版 / 增量替换）
   t('V11 存在解锁片段构造函数且被三处引用（安装/便携/增量）', upSrc.indexOf('function buildUnlockBlock(') >= 0 && (upSrc.match(/\.\.\.buildUnlockBlock\(/g) || []).length === 3);
   t('V11 解锁片段含强制结束与轮询判定', upSrc.indexOf('Stop-Process -Name $exeName') >= 0 && upSrc.indexOf('Test-FileLocked') >= 0
-    && upSrc.indexOf('Wait-Process -Id $mainPid -Timeout 15') >= 0 && upSrc.indexOf('for ($i = 0; $i -lt 24; $i++)') >= 0);
+    // v1.9.8（F13）：等待 15→30 秒、轮询 24→120 次（真机实测锁释放慢于 27 秒）
+    && upSrc.indexOf('Wait-Process -Id $mainPid -Timeout 30') >= 0 && upSrc.indexOf('for ($i = 0; $i -lt 120; $i++)') >= 0);
   t('V11 仍占用时中止安装并写日志（不静默失败）', upSrc.indexOf('if (-not $unlocked) {') >= 0 && upSrc.indexOf('exit 3') >= 0 && upSrc.indexOf('still locked') >= 0);
   t('V11 只结束挂在安装目录内的 python 子进程', upSrc.indexOf('$_.CommandLine -like ("*" + $installDir + "*")') >= 0);
   const ps1Inst11 = fs.readFileSync((() => {

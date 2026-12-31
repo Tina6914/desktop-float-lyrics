@@ -471,7 +471,8 @@ check('installer 助手脚本包含安装包路径、安装目录、目标 exe',
   const script = fs.readFileSync(res.helperPath, 'utf8');
   // v1.5.8 纠偏（r85）：不再只 Wait-Process 放行，改为 PID 入变量 → 等待 → 强制结束 → 轮询解锁后才安装
   assert.match(script, /\$mainPid = 12345/);
-  assert.match(script, /Wait-Process -Id \$mainPid -Timeout 15/);
+  // v1.9.8（F13）：等待窗口 15→30 秒（真机实测锁释放慢于 27 秒）
+  assert.match(script, /Wait-Process -Id \$mainPid -Timeout 30/);
   assert.match(script, /Stop-Process -Id \$mainPid -Force/);
   assert.match(script, /function Test-FileLocked/);
   assert.match(script, /exit 3/);
