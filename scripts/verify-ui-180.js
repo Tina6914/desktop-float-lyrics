@@ -306,14 +306,14 @@ async function run() {
   promptWin.webContents.send('prompt:data', promptData);
   await delay(150);
 
-  await scenario('B1 预览行首序号 ①②③', async () => {
+  await scenario('B1 预览行首序号 (1)(2)(3)', async () => {
     const r = await evalIn(promptWin, `(() => ({
       rows: document.querySelectorAll('.prow').length,
       idx: Array.from(document.querySelectorAll('.prow-index')).map((s) => s.textContent),
       role: Array.from(document.querySelectorAll('.prow-role')).map((s) => s.textContent),
     }))()`);
     assert(r.rows === 3, `预览应为 3 行，实际 ${r.rows}`);
-    assert(r.idx.join('') === '①②③', `序号应为 ①②③，实际 ${r.idx.join('')}`);
+    assert(r.idx.join('') === '(1)(2)(3)', `序号应为 (1)(2)(3)，实际 ${r.idx.join('')}`);
     assert(r.role.join('') === '主副主', `角色徽标应为 主副主，实际 ${r.role.join('')}`);
   });
 
@@ -328,12 +328,12 @@ async function run() {
       };
     })()`);
     assert(r.rows === 2, `删行后应为 2 行，实际 ${r.rows}`);
-    assert(r.idx.join('') === '①②', `删行后序号应重排为 ①②，实际 ${r.idx.join('')}`);
+    assert(r.idx.join('') === '(1)(2)', `删行后序号应重排为 (1)(2)，实际 ${r.idx.join('')}`);
   });
 
-  await scenario('B3 序号边界 1/20/21/36/51', async () => {
+  await scenario('B3 序号统一为 (n)：1/20/21/35/36/50/51', async () => {
     const r = await evalIn(promptWin, `(() => [1, 20, 21, 35, 36, 50, 51].map((n) => previewIndexLabel(n)))()`);
-    const want = ['①', '⑳', '㉑', '㉟', '㊱', '㊿', '(51)'];
+    const want = ['(1)', '(20)', '(21)', '(35)', '(36)', '(50)', '(51)'];
     assert(r.join('|') === want.join('|'), `序号边界不符，实际 ${r.join('|')}`);
   });
 

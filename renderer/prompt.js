@@ -678,11 +678,10 @@ function onTimeBlur(rowId, which, input) {
 }
 
 // 渲染左侧预览区：每行 = 角色徽标 + 可编辑起止时间 + 可编辑文本 + 删除按钮
-// v1.8.0：预览行首序号——1–20 ①–⑳、21–50 ㉑–㊿、51 起 (51)…
+// v1.9.10：预览行首序号统一为括号数字 (1)…(n)。
+// 原四段规则（①…⑳ / ㉑…㉟ / ㊱…㊿ / (51)…）因 Unicode 带圈数字只到 50，
+// 51 行起被迫换成 (51)，与修改预览页一起出现两种观感；按用户裁定统一为括号数字。
 function previewIndexLabel(n) {
-  if (n >= 1 && n <= 20) return String.fromCharCode(0x2460 + n - 1);
-  if (n >= 21 && n <= 35) return String.fromCharCode(0x3251 + n - 21);
-  if (n >= 36 && n <= 50) return String.fromCharCode(0x32b1 + n - 36);
   return `(${n})`;
 }
 

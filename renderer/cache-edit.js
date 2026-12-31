@@ -190,11 +190,9 @@ function validateRows(list) {
 
 /* ---------------- 渲染 ---------------- */
 
-// v1.9.9（r9-2）：行首序号与识别预览页同一套规则——1–20 ①–⑳、21–35 ㉑–㉟、36–50 ㊱–㊿、51 起 (51)…
+// v1.9.10：行首序号与识别预览页一致，统一为括号数字 (1)…(n)，不再混用带圈字符。
+// 原四段规则在 51 行起换成 (51)，两页都出现两种观感；按用户裁定统一。
 function editIndexLabel(n) {
-  if (n >= 1 && n <= 20) return String.fromCharCode(0x2460 + n - 1);
-  if (n >= 21 && n <= 35) return String.fromCharCode(0x3251 + n - 21);
-  if (n >= 36 && n <= 50) return String.fromCharCode(0x32b1 + n - 36);
   return `(${n})`;
 }
 

@@ -119,10 +119,11 @@ body {
 
 /* v1.9.9（r9-2）：行首序号，取识别预览页 .prow-index 提亮后的同一个值 0.62。
    .edit-row 为 flex，只有 .edit-text 是 flex:1 / min-width:0 的收缩项，
-   这里固定 18px 不参与伸缩，因此不会与现有行内布局冲突。 */
+   这里固定宽度不参与伸缩，因此不会与现有行内布局冲突。
+   v1.9.10：序号统一为括号数字 (1)…(n)，宽度 18px → 28px 以容纳 (60)，与 .prow-index 同宽。 */
 .edit-index {
   flex: 0 0 auto;
-  width: 18px;
+  width: 28px;
   text-align: right;
   font-size: 11px;
   line-height: 1;

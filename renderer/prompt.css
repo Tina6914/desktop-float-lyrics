@@ -545,10 +545,10 @@ body {
   color: #ffffff;
 }
 
-/* 行首序号：按预览行顺序 ①…⑳ / ㉑…㉟ / ㊱…㊿ / (51)… */
+/* 行首序号：v1.9.10 起统一为括号数字 (1)…(n)；宽度 18px → 28px 以容纳 (60) */
 .prow-index {
   flex: 0 0 auto;
-  width: 18px;
+  width: 28px;
   text-align: right;
   font-size: 11px;
   line-height: 1;
