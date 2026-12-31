@@ -107,14 +107,31 @@ function makeId() {
 }
 
 // 由结构化 ASR 分段生成初始行：每句一条「主音轨」，各自一组
+// v1.9.9：ASR 分段本身很长时按字数拆成多行（时间按字符数比例摊开），预览不再出现一整行长歌词；
+// 拆分规则与主进程共用 js/lyrics-split.js，阈值与会话侧完全一致。
 function buildInitialRows(segments) {
   const rows = [];
   let gid = 0;
+  const splitter = (typeof window !== 'undefined' && window.LyricsSplit) || null;
   (segments || []).forEach((seg) => {
     const startMs = Number(seg && seg.startMs);
+    const endMs = Number(seg && seg.endMs);
     const text = String(seg && seg.text != null ? seg.text : '').trim();
     if (!Number.isFinite(startMs) || startMs < 0) return;
-    rows.push({ id: makeId(), group: gid++, role: 'main', startMs: Math.round(startMs), text });
+    const parts = splitter ? splitter.splitLongText(text) : [text];
+    if (parts.length <= 1) {
+      rows.push({ id: makeId(), group: gid++, role: 'main', startMs: Math.round(startMs), text });
+      return;
+    }
+    const weights = parts.map((p) => Math.max(1, splitter.countChars(p)));
+    const total = weights.reduce((a, b) => a + b, 0);
+    const span = Number.isFinite(endMs) && endMs > startMs ? endMs - startMs : 0;
+    let acc = 0;
+    parts.forEach((p) => {
+      const partStart = Math.round(startMs + (span * acc) / total);
+      acc += Math.max(1, splitter.countChars(p));
+      rows.push({ id: makeId(), group: gid++, role: 'main', startMs: partStart, text: p });
+    });
   });
   return rows;
 }

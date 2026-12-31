@@ -18,6 +18,8 @@ const readline = require('node:readline');
 
 const aligner = require('./aligner');
 const importer = require('./importer');
+// v1.9.9：长句拆分（识别结果 / 仅获取歌词 / 手动导入 三条路径统一收口）
+const lyricsSplit = require('./lyrics-split');
 
 const STATE = {
   IDLE: 'idle',
@@ -350,8 +352,10 @@ try {
       this.log('warn', `缓存编辑提交解析失败：${JSON.stringify(parsed.errors)}`);
       return { ok: false, message: parsed.errors.map((e) => `第 ${e.line} 行：${e.message}`).join('；'), errors: parsed.errors };
     }
-    const units = importer.groupsToUnits(parsed.groups);
-    const totalSubs = parsed.groups.reduce((acc, g) => acc + g.subs.length, 0);
+    // v1.9.9（r9-3）：缓存编辑提交同样收口长句拆分，避免编辑后缓存里又留下长歌词
+    const units = lyricsSplit.splitUnits(importer.groupsToUnits(parsed.groups));
+    const mainCount = units.filter((u) => u.mainTrack != null).length;
+    const totalSubs = units.reduce((acc, u) => acc + (Array.isArray(u.subTracks) ? u.subTracks.length : 0), 0);
     const lyrics = {
       units,
       source: 'manual',
@@ -361,7 +365,7 @@ try {
       mode: 'manual',
       groups: parsed.groups.length,
     };
-    this.log('info', `缓存编辑提交：${units.length} 组（主音轨 ${units.length}，副音轨 ${totalSubs}）`);
+    this.log('info', `缓存编辑提交：${units.length} 组（主音轨 ${mainCount}，副音轨 ${totalSubs}）`);
     this._saveLyricsCache(lyrics, '缓存编辑提交');
     this._pushLyrics(lyrics);
     return { ok: true, unitCount: units.length };
@@ -701,7 +705,13 @@ try {
 
     const sentencesSame = aligned.stats.sentencesSame && std.lines.length > 0;
     if (sentencesSame) {
-      const units = aligned.units;
+      // v1.9.9（r9-3）：对齐单元与标准文本行一一对应，plainText 单行很长时会整句堆在一行；
+      // 这里统一按可视字符数拆长句（时间按字数比例摊开），缓存与悬浮窗用的是同一份拆分结果。
+      const rawUnits = aligned.units;
+      const units = lyricsSplit.splitUnits(rawUnits);
+      if (units.length !== rawUnits.length) {
+        this.log('info', `长句拆分：${rawUnits.length} → ${units.length} 个歌词单元`);
+      }
       const lyrics = {
         units,
         source: search.source,
@@ -808,12 +818,17 @@ try {
 
     const STEP_MS = 4000;
     const total = std.lines.length;
-    const units = std.lines.map((line, index) => {
+    const rawUnits = std.lines.map((line, index) => {
       const startMs = index * STEP_MS;
       const endMs = index + 1 < total ? (index + 1) * STEP_MS : durationMs > startMs ? durationMs : startMs + STEP_MS;
       const chars = aligner.toComparableChars(line.text);
       return { index, text: line.text, startMs, endMs, charCount: chars.length, matchedChars: 0 };
     });
+    // v1.9.9（r9-3）：仅获取歌词同样按 plainText 单行成句，长行也要拆；时间段按字数比例摊开
+    const units = lyricsSplit.splitUnits(rawUnits);
+    if (units.length !== rawUnits.length) {
+      this.log('info', `长句拆分（仅获取歌词）：${rawUnits.length} → ${units.length} 句`);
+    }
 
     this.log(
       'info',
@@ -904,9 +919,11 @@ try {
       return { ok: false, message: parsed.errors.map((e) => `第 ${e.line} 行：${e.message}`).join('；'), errors: parsed.errors };
     }
 
-    const units = importer.groupsToUnits(parsed.groups);
-    const totalSubs = parsed.groups.reduce((acc, g) => acc + g.subs.length, 0);
-    this.log('info', `手动导入成功：${units.length} 组（主音轨 ${units.length}，副音轨 ${totalSubs}）`);
+    // v1.9.9（r9-3）：手动导入的标准文本行也可能很长，提交时统一拆长句
+    const units = lyricsSplit.splitUnits(importer.groupsToUnits(parsed.groups));
+    const mainCount = units.filter((u) => u.mainTrack != null).length;
+    const totalSubs = units.reduce((acc, u) => acc + (Array.isArray(u.subTracks) ? u.subTracks.length : 0), 0);
+    this.log('info', `手动导入成功：${units.length} 组（主音轨 ${mainCount}，副音轨 ${totalSubs}）`);
     this.pendingImport = null;
 
     this._setState(STATE.IDLE, '');

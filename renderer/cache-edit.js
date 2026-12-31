@@ -190,6 +190,14 @@ function validateRows(list) {
 
 /* ---------------- 渲染 ---------------- */
 
+// v1.9.9（r9-2）：行首序号与识别预览页同一套规则——1–20 ①–⑳、21–35 ㉑–㉟、36–50 ㊱–㊿、51 起 (51)…
+function editIndexLabel(n) {
+  if (n >= 1 && n <= 20) return String.fromCharCode(0x2460 + n - 1);
+  if (n >= 21 && n <= 35) return String.fromCharCode(0x3251 + n - 21);
+  if (n >= 36 && n <= 50) return String.fromCharCode(0x32b1 + n - 36);
+  return `(${n})`;
+}
+
 function updateCount() {
   els.count.textContent = `${rows.length} 行`;
 }
@@ -212,10 +220,16 @@ function renderList() {
     els.list.appendChild(empty);
     return;
   }
-  rows.forEach((row) => {
+  rows.forEach((row, rowIndex) => {
     const div = document.createElement('div');
     div.className = `edit-row ${row.role}`;
     div.dataset.id = String(row.id);
+
+    // v1.9.9（r9-2）：按当前列表顺序显示序号；renderList 每次重建 DOM，增删 / 导入 / 换轨后自然重排
+    const index = document.createElement('span');
+    index.className = 'edit-index';
+    index.textContent = editIndexLabel(rowIndex + 1);
+    div.appendChild(index);
 
     const role = document.createElement('span');
     role.className = 'edit-role';

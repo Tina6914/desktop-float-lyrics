@@ -625,8 +625,22 @@ function leftovers(dir) {
     // v1.8.8：含空格/中文的文件名在 porcelain 里带引号（如 "学号 姓名 ….docx"），先剥引号再判白名单
     .map((f) => f.replace(/^"|"$/g, ''))
     .filter(Boolean);
+  // v1.9.9（r9-1/2/3，用户已批「按项目惯例维护 V10 白名单」）：本版是歌词业务版本，
+  // 序号提亮 / 修改预览页序号 / 长句拆分必然改动下列 7 个文件，故用一份受控清单显式放行；
+  // 除此之外「歌词 / 缓存 / 曲库 / 识别」业务文件仍然零改动，防串改内核不变。
+  // 与既往逐版放行同口径（v1.6.5 rate.js、v1.8.4 update-sources.js、v1.8.8 pipeline.js…），
+  // 只是这次放行的是歌词业务文件，故额外用一条断言把清单本身锁成 7 个、不许顺手扩张。
+  const R9_ALLOWED = [
+    'js/lyrics-split.js', 'js/pipeline.js',
+    'renderer/prompt.css', 'renderer/prompt.html', 'renderer/prompt.js',
+    'renderer/cache-edit.css', 'renderer/cache-edit.js',
+  ];
   const business = ['renderer/renderer.js', 'renderer/style.css', 'renderer/cache-edit.js', 'renderer/cache-edit.html', 'js/lyrics-cache.js', 'js/importer.js', 'js/aligner.js', 'scripts/smtc-bridge.ps1'];
-  t('V10 歌词 / 缓存 / 曲库 / 识别相关文件零改动', business.every((f) => touched.indexOf(f) < 0), touched.filter((f) => business.indexOf(f) >= 0).join(','));
+  t('V10 歌词 / 缓存 / 曲库 / 识别相关文件零改动（v1.9.9 r9 受控清单除外）',
+    business.every((f) => R9_ALLOWED.indexOf(f) >= 0 || touched.indexOf(f) < 0),
+    touched.filter((f) => business.indexOf(f) >= 0 && R9_ALLOWED.indexOf(f) < 0).join(','));
+  t('V10 v1.9.9 r9 受控清单恰为 7 个业务文件（防白名单顺手扩张）',
+    R9_ALLOWED.length === 7 && new Set(R9_ALLOWED).size === 7 && R9_ALLOWED.indexOf('renderer/cache-edit.js') >= 0);
   // v1.8.8（N8，已批）：`js/pipeline.js` 仅允许日志轮转这一处卫生改动（LOG_MAX_BYTES + .1 备份），
   // 不把它整体当「零改动业务文件」，但改法受限断言——除轮转外不得有其它改动痕迹。
   const pipeSrc = (() => {
@@ -648,8 +662,11 @@ function leftovers(dir) {
   // v1.8.4：更新源候选（镜像前缀与候选顺序）模块 js/update-sources.js 同属更新链路，纳入白名单
   // v1.8.8（N8，已批）：`js/pipeline.js` 纳入允许范围（仅日志轮转；业务零改动仍由上方 V10 专门断言兜底，其它业务文件不得动）
   // v1.9.6：`README.md` 纳入允许范围——本轮同步刷新了版本号与更新链路行为说明（纯文档，不动业务）
+  // v1.9.9（r9-1/2/3，已批）：上方 R9_ALLOWED 的 7 个文件同属本版受控改动，纳入允许范围；
+  // 其余歌词业务文件不得动仍由 V10 首条断言兜底，pipeline.js 的 N8 轮转限制也照旧。
+  // v1.9.9：`.workbuddy/` 与 scripts/、docs/ 同属过程物料 / 项目数据（日志与记忆），不参与产品改动范围判定。
   const ALLOW_PREFIX = ['renderer/update.', 'renderer/settings.', 'js/updater.js', 'js/rate.js', 'js/delta-diag.js', 'js/fsx.js', 'js/update-sources.js', 'js/settings.js', 'js/patch.js', 'js/zip.js', 'js/pipeline.js', 'main.js', 'preload.js',
-    'package.json', 'CHANGELOG.md', 'README.md', 'version.json', 'scripts/', '.gitignore', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md', '更新分发', '更新助手拉起'];
+    'package.json', 'CHANGELOG.md', 'README.md', 'version.json', 'scripts/', '.gitignore', '.workbuddy/', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md', '更新分发', '更新助手拉起'];
   // v1.6.2：每版都会新增按版本命名的中文工作文档（如 `v1.6.2-空版本-工作文档.md`）。
   // 工作文档是过程物料、非产品改动，按后缀放行，避免逐版往白名单里钉文件名。
   // v1.6.3：改动清单 / 诊断文档同样属过程物料，按 `-工作文档.md` / `更新助手拉起…` 前缀放行。
@@ -658,12 +675,13 @@ function leftovers(dir) {
   // v1.8.8：用户放进工作区的实验报告等 .docx 属个人物料，不参与工程改动范围判定
   const inScope = (f) =>
     ALLOW_PREFIX.some((p) => f.indexOf(p) === 0) ||
+    R9_ALLOWED.indexOf(f) >= 0 ||
     /-工作文档\.md$/.test(f) ||
     /-改动清单与测试计划\.md$/.test(f) ||
     /-诊断与修复方案\.md$/.test(f) ||
     /\.docx$/.test(f) ||
     /^完整修复方案-/.test(f);
-  t('V10 改动全部落在更新链路 UI / 样式 / 版本与测试脚本范围内', touched.every(inScope), touched.filter((f) => !inScope(f)).join(' | ') || '无越界文件');
+  t('V10 改动全部落在允许范围内（更新链路 / 版本 / 测试脚本 + v1.9.9 r9 受控清单）', touched.every(inScope), touched.filter((f) => !inScope(f)).join(' | ') || '无越界文件');
 
   /* ===== V14 v1.6.0 升级失败可感知（助手启动回执 / 安装结果闭环 / 手动兜底） ===== */
   lines.push('--- V14 升级失败可感知（v1.6.0） ---');

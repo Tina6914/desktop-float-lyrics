@@ -545,13 +545,14 @@ body {
   color: #ffffff;
 }
 
-/* 行首序号：按预览行顺序 ①…⑳ / ㉑…㊿ / (51)… */
+/* 行首序号：按预览行顺序 ①…⑳ / ㉑…㉟ / ㊱…㊿ / (51)… */
 .prow-index {
   flex: 0 0 auto;
   width: 18px;
   text-align: right;
   font-size: 11px;
   line-height: 1;
-  color: rgba(255, 255, 255, 0.34);
+  /* v1.9.9：原来 0.34 在暗底上偏黑，看着费劲；提亮到 0.62（同色阶，只调亮度） */
+  color: rgba(255, 255, 255, 0.62);
   font-variant-numeric: tabular-nums;
 }
