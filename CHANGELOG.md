@@ -1,3 +1,13 @@
+## v1.9.7
+
+### 🐞 修掉 1.9.6「启动补写整段失效」+ 备份路径落盘 + 护栏改成真跑脚本
+
+- **启动补写整段失效（F14）**：1.9.6 给卸载项名字加版本同步时，`ensureInstallLocation` 拼的 PowerShell 脚本少写一个右花括号（`foreach` / `-like` / `if(版本非空)` / `if(-match 版本段)` 开了 4 层块，收尾只给了 3 个 `}`），PowerShell 直接 `ParserError: Missing closing '}'`，**整段补写一句都没执行**——连 `DisplayVersion` / `InstallLocation` 的启动自愈也一起空转。spawn 又用了 `stdio: 'ignore'`，报错被吞掉，现场只表现为「卸载项名字停在 1.9.5」。本次补齐括号，并在源码里就地写明「开几层就收几个、改这段要跑 A9」。
+- **意图文件保留备份路径（F12）**：`writeUpdateIntent` 原来是 6 字段白名单，把 `commitUpdate` 传进来的 `backupPath` 静默丢掉；装后核对失败时 `restoreInstallDir()` 拿不到备份路径，备份明明还在却提示「未找到可用备份」。现在 `backupPath` 一并落盘，回滚与文案都有据可依。
+- **护栏从文本断言升级为真跑脚本**：`scripts/verify-update-196.js` 由 7 条扩到 **11 条**，新增 C 组——用假 `app` 复现 `ensureInstallLocation` 实际 spawn 的 `-EncodedCommand` 脚本、断言花括号平衡、交给 PowerShell `Parser::ParseInput` 断 0 个语法错误，并锁住 `backupPath` 不得再被丢。先前那 7 条纯文本断言看不出括号数，才让 1.9.6 漏了这处。
+- **不变的部分**：歌词、缓存、曲库、识别、悬浮窗与设置业务零改动；下载、校验、续传、镜像选源与增量策略不变；1.9.6 的 F11（卸载项名字跟着版本走）在此版才真正生效——本次升级后「应用和功能」里的名字应变成「桌面悬浮歌词 1.9.7」。
+- **发布前验证**：`node --check` 通过；`scripts/verify-*.js` **33/33** 全绿（`verify-update-196` 11/0，A8 实测 4 开 / 4 闭，A9 解析 0 错误）。
+
 ## v1.9.5
 
 ### 🐞 修掉「升级成功仍弹升级未完成」的真根因

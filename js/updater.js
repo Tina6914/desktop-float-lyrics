@@ -2504,11 +2504,14 @@ const helper = this.spawnHelper(helperPath, logPath);
     try {
       this._ensureDir(this.tempRoot);
       const intentPath = path.join(this.tempRoot, UPDATE_INTENT_FILE);
+      // v1.9.7（F12）：这里以前只写 6 个字段的白名单，把 commitUpdate 传进来的 backupPath 静默丢了——
+      // 装后核对失败时 restoreInstallDir 拿不到备份路径，明明备份还在却提示「未找到可用备份」。
       const payload = {
         expectedVersion: String((info && info.expectedVersion) || ''),
         installerPath: String((info && info.installerPath) || ''),
         logPath: String((info && info.logPath) || ''),
         installDir: String((info && info.installDir) || ''),
+        backupPath: String((info && info.backupPath) || ''),
         mode: String((info && info.mode) || 'installer'),
         committedAt: Date.now(),
         notified: false,

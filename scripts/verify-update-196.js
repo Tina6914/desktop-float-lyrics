@@ -21,7 +21,9 @@
  */
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const childProcess = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const mainSrc = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
@@ -63,6 +65,13 @@ const registryStep = (() => {
   return updaterSrc.slice(i, j > 0 ? j : i + 2000);
 })();
 
+const intentBlock = (() => {
+  const i = updaterSrc.indexOf('writeUpdateIntent(info)');
+  if (i < 0) return '';
+  const j = updaterSrc.indexOf('readUpdateIntent()', i);
+  return updaterSrc.slice(i, j > 0 ? j : i + 1500);
+})();
+
 console.log('A 组 代码底线（防回退）');
 
 check(
@@ -97,6 +106,115 @@ check(
 
 console.log('B 组 版本一致性');
 check('B1 package.json 版本为 1.9.x', /^1\.9\.\d+$/.test(pkg.version), '实际 ' + pkg.version);
+
+console.log('C 组 生成脚本可解析 / 意图文件字段（F14 / F12）');
+
+/**
+ * F14 护栏（v1.9.7）：ensureInstallLocation 的 PowerShell 脚本是用字符串拼出来的，
+ * 文本断言看不出括号数——1.9.6 加 DisplayName 那段时少写一个 `}`，PowerShell 直接
+ * ParserError（Missing closing '}'），整段启动补写一句都没执行，而且启动用的
+ * `stdio: 'ignore'` 把 stderr 也吞了，现场只能看到「DisplayName 没变」。
+ * 所以这里真的把脚本复现出来（同参数同拼接），再交给 PowerShell 解析。
+ */
+const builtScript = (() => {
+  try {
+    let captured = null;
+    const fakeApp = {
+      isPackaged: true,
+      getPath: () => 'D:/desktop-float-lyrics/桌面悬浮歌词.exe',
+      getVersion: () => '1.9.6',
+    };
+    const fakeRequire = (id) => {
+      if (id === 'child_process') {
+        return {
+          spawn: (cmd, args) => {
+            captured = { cmd, args };
+            return { unref() {} };
+          },
+        };
+      }
+      return require(id);
+    };
+    const fakeProcess = { env: {} };
+    const fn = new Function(
+      'app',
+      'path',
+      'require',
+      'process',
+      // ensureBlock 截到函数末尾那个 "\n}" 之前（不含最后的 `}`），这里补回来再调用
+      ensureBlock + '\n}' + '\n  ensureInstallLocation();'
+    );
+    fn(fakeApp, path, fakeRequire, fakeProcess);
+    if (!captured || !Array.isArray(captured.args)) return '';
+    const idx = captured.args.indexOf('-EncodedCommand');
+    if (idx < 0 || !captured.args[idx + 1]) return '';
+    return Buffer.from(String(captured.args[idx + 1]), 'base64').toString('utf16le');
+  } catch (_) {
+    return '';
+  }
+})();
+
+check(
+  'A7 能复现出启动补写脚本（含 DisplayName 同步）',
+  builtScript.indexOf('-Name DisplayName') >= 0,
+  '脚本没生成出来，或 F11 的 DisplayName 同步被删掉了'
+);
+
+const braceBalance = (() => {
+  const open = (builtScript.match(/\{/g) || []).length;
+  const close = (builtScript.match(/\}/g) || []).length;
+  return { open, close, ok: open > 0 && open === close };
+})();
+
+check(
+  'A8 补写脚本花括号平衡',
+  braceBalance.ok,
+  'F14：1.9.6 是 4 个 { 对 3 个 }，PowerShell 直接 ParserError。实测 ' +
+    braceBalance.open +
+    ' 开 / ' +
+    braceBalance.close +
+    ' 闭'
+);
+
+const psParse = (() => {
+  if (!builtScript) return { skipped: true, reason: '脚本没生成出来' };
+  try {
+    const tmpFile = path.join(os.tmpdir(), 'dfl-verify-196-ensure.ps1');
+    fs.writeFileSync(tmpFile, builtScript, 'utf8');
+    const ps = [
+      '$e=$null;$t=$null;',
+      "$src=[System.IO.File]::ReadAllText('" + tmpFile.replace(/'/g, "''") + "',[System.Text.Encoding]::UTF8);",
+      '[System.Management.Automation.Language.Parser]::ParseInput($src,[ref]$t,[ref]$e) | Out-Null;',
+      "if($e.Count -gt 0){$e|ForEach-Object{'PARSE_ERR: ' + $_.Message};exit 1};exit 0",
+    ].join('');
+    const enc = Buffer.from(ps, 'utf16le').toString('base64');
+    const res = childProcess.spawnSync(
+      'powershell',
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc],
+      { encoding: 'utf8', timeout: 20000 }
+    );
+    if (res.error) return { skipped: true, reason: String(res.error.code || res.error.message) };
+    return { ok: res.status === 0, out: String(res.stdout || '') + String(res.stderr || '') };
+  } catch (err) {
+    return { skipped: true, reason: String((err && err.message) || err) };
+  }
+})();
+
+if (psParse.skipped) {
+  console.log('  skip A9 PowerShell 语法解析（跳过原因：' + psParse.reason + '）');
+} else {
+  check(
+    'A9 补写脚本通过 PowerShell 语法解析（0 个 parse 错误）',
+    psParse.ok === true,
+    (psParse.out || '').trim().slice(0, 300)
+  );
+}
+
+check(
+  'A10 升级意图保留 backupPath（F12）',
+  /backupPath:\s*String\(\(info && info\.backupPath\)/.test(intentBlock),
+  '丢了 backupPath → 装失败时备份还在却提示「未找到可用备份」'
+);
 
 console.log('');
 console.log('结果：' + pass + ' 通过 / ' + fail + ' 失败');

@@ -230,9 +230,13 @@ function ensureInstallLocation() {
     "' -ErrorAction SilentlyContinue;" +
     // v1.9.6（F11）：卸载项名字里的版本号也一并刷新——安装器把它写成「桌面悬浮歌词 1.9.0」这种
     // 「前缀 + 版本号」形态，增量热更不经过安装器就会一直停在旧号码。只替换尾部版本段，前缀原样保留。
+    // v1.9.7（F14）：上面开的是 4 层块（foreach / -like / if(版本非空) / if(-match 版本段)），
+    // 收尾就必须是 4 个 `}`。1.9.6 这里少写了一个，PowerShell 直接 ParserError
+    // （Missing closing '}' in statement block），整段启动补写一句都没执行——连 DisplayVersion /
+    // InstallLocation 的启动自愈也一起空转。改动这段请顺手跑 scripts/verify-update-196.js 的 A9。
     "if([string]$p.DisplayName -match '[0-9]+([.][0-9]+)+$'){Set-ItemProperty -Path $k.PSPath -Name DisplayName -Value ($p.DisplayName -replace '[0-9]+([.][0-9]+)+$', '" +
     escapedVer +
-    "') -ErrorAction SilentlyContinue}}}";
+    "') -ErrorAction SilentlyContinue}}}}";
   try {
     // v1.9.4（F9）：1.9.3 里这段从没生效过——实测两处都栽了：
     //   ① 中文走命令行参数：Node spawn 的 `-Command` 到 PowerShell 匹配不到「桌面悬浮歌词」；
