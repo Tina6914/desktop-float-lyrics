@@ -227,7 +227,12 @@ function ensureInstallLocation() {
     escapedVer +
     "'){Set-ItemProperty -Path $k.PSPath -Name DisplayVersion -Value '" +
     escapedVer +
-    "' -ErrorAction SilentlyContinue}}}";
+    "' -ErrorAction SilentlyContinue;" +
+    // v1.9.6（F11）：卸载项名字里的版本号也一并刷新——安装器把它写成「桌面悬浮歌词 1.9.0」这种
+    // 「前缀 + 版本号」形态，增量热更不经过安装器就会一直停在旧号码。只替换尾部版本段，前缀原样保留。
+    "if([string]$p.DisplayName -match '[0-9]+([.][0-9]+)+$'){Set-ItemProperty -Path $k.PSPath -Name DisplayName -Value ($p.DisplayName -replace '[0-9]+([.][0-9]+)+$', '" +
+    escapedVer +
+    "') -ErrorAction SilentlyContinue}}}";
   try {
     // v1.9.4（F9）：1.9.3 里这段从没生效过——实测两处都栽了：
     //   ① 中文走命令行参数：Node spawn 的 `-Command` 到 PowerShell 匹配不到「桌面悬浮歌词」；

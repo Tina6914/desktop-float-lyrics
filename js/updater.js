@@ -2291,6 +2291,8 @@ const helper = this.spawnHelper(helperPath, logPath);
       '    $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue',
       "    if ($p.DisplayName -like '*桌面悬浮歌词*') {",
       '      if ($manifestVer) { Set-ItemProperty -Path $k.PSPath -Name DisplayVersion -Value $manifestVer -ErrorAction SilentlyContinue }',
+      // v1.9.6（F11）：名字里的版本号同样刷新（只动尾部版本段，保留「桌面悬浮歌词」前缀）
+      "      if ($manifestVer -and ([string]$p.DisplayName -match '[0-9]+([.][0-9]+)+$')) { Set-ItemProperty -Path $k.PSPath -Name DisplayName -Value ($p.DisplayName -replace '[0-9]+([.][0-9]+)+$', $manifestVer) -ErrorAction SilentlyContinue }",
       '      if ($targetDir) { Set-ItemProperty -Path $k.PSPath -Name InstallLocation -Value $targetDir -ErrorAction SilentlyContinue }',
       '      Add-Content -LiteralPath $log -Value "$([datetime]::Now) registry sync version=$manifestVer dir=$targetDir" -Encoding UTF8',
       '    }',

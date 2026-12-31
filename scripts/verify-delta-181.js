@@ -21,7 +21,25 @@ const http = require('node:http');
 const ROOT = path.resolve(__dirname, '..');
 const DIST = path.join(ROOT, 'dist');
 const WORK = path.join(os.tmpdir(), 'dfl-verify-181-' + Date.now());
-const INSTALL = path.join(DIST, 'win-unpacked-1.7.0');
+// v1.9.6：旧基线目录（1.7.0/1.8.x）已按用户确认清理，仅保留 1.9.4 回滚基线与当前 1.9.5 解包；
+// 用例改为「优先 1.9.4，否则取任一可用 win-unpacked-* 基线」，避免把人删掉的历史目录写死成前置条件。
+function resolveBaseline() {
+  const prefer = ['win-unpacked-1.9.4', 'win-unpacked-1.7.0'];
+  for (const n of prefer) {
+    const p = path.join(DIST, n);
+    if (fs.existsSync(path.join(p, 'resources', 'app.asar'))) return p;
+  }
+  const candidates = fs
+    .readdirSync(DIST)
+    .filter((n) => n.startsWith('win-unpacked') && !n.startsWith('win-unpacked-verify'))
+    .sort();
+  for (const n of candidates) {
+    const p = path.join(DIST, n);
+    if (fs.existsSync(path.join(p, 'resources', 'app.asar'))) return p;
+  }
+  return '';
+}
+const INSTALL = resolveBaseline();
 // v1.8.5：发布收尾已把 1.8.0 整组归档到 dist/archive-1.8.0/，用例输入随归档目录取（原 dist 根固定路径已失效）
 const ARC_180 = path.join(DIST, 'archive-1.8.0');
 const FILES = {

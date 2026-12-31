@@ -646,8 +646,9 @@ function leftovers(dir) {
   // v1.8.3：更新链路的文件系统适配层 js/fsx.js（original-fs 优先）同样是更新链路模块，纳入白名单
   // v1.8.4：更新源候选（镜像前缀与候选顺序）模块 js/update-sources.js 同属更新链路，纳入白名单
   // v1.8.8（N8，已批）：`js/pipeline.js` 纳入允许范围（仅日志轮转；业务零改动仍由上方 V10 专门断言兜底，其它业务文件不得动）
+  // v1.9.6：`README.md` 纳入允许范围——本轮同步刷新了版本号与更新链路行为说明（纯文档，不动业务）
   const ALLOW_PREFIX = ['renderer/update.', 'renderer/settings.', 'js/updater.js', 'js/rate.js', 'js/delta-diag.js', 'js/fsx.js', 'js/update-sources.js', 'js/settings.js', 'js/patch.js', 'js/zip.js', 'js/pipeline.js', 'main.js', 'preload.js',
-    'package.json', 'CHANGELOG.md', 'version.json', 'scripts/', '.gitignore', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md', '更新分发', '更新助手拉起'];
+    'package.json', 'CHANGELOG.md', 'README.md', 'version.json', 'scripts/', '.gitignore', 'docs/', '测试报告-', '版本说明-', '开发运维规则与工作文档.md', '更新分发', '更新助手拉起'];
   // v1.6.2：每版都会新增按版本命名的中文工作文档（如 `v1.6.2-空版本-工作文档.md`）。
   // 工作文档是过程物料、非产品改动，按后缀放行，避免逐版往白名单里钉文件名。
   // v1.6.3：改动清单 / 诊断文档同样属过程物料，按 `-工作文档.md` / `更新助手拉起…` 前缀放行。
