@@ -28,8 +28,20 @@ CREDIT_WORDS = (
     "合唱", "混音", "录音", "吉他", "贝斯", "鼓", "键盘", "和声", "监制", "发行", "出品",
     "母带", "统筹", "企划", "艺术指导", "演唱", "原唱", "翻唱", "词曲", "录音棚", "制作",
     "SP", "OP", "版权", "出品方", "发行方", "封面", "文案", "和音", "配唱",
+    # v2.2.0：新批次曲库 .lrc 出现的元数据变体（合声 / ISRC / 乐器与制作标签）
+    "合声", "ISRC", "Bass", "Drums", "Guitar", "Vocal", "Chorus", "Piano", "Violin",
+    "乐团", "人声编辑", "音频编辑", "小提琴", "中提琴", "大提琴", "钢琴", "二胡", "笛子",
+    "琵琶", "童声独唱", "美工", "特别支持", "特别鸣谢", "合成器", "Programming",
 )
 CREDIT_LINE_RE = re.compile(r"^\s*([^：:]{1,12})[：:]\s*\S+")
+# v2.2.0：英文/缩写标签的制作信息行（如 "C.Bass：…"、"Synth Programming : …"）；
+# 只认 ASCII 开头的标签，中文歌词行不会被误伤。
+CREDIT_EN_LINE_RE = re.compile(r"^\s*[A-Za-z][A-Za-z0-9.\- ]{0,24}[：:]\s*\S+")
+# 无冒号的 ISRC 编号行、版权/授权声明行（不是歌词）
+ISRC_LINE_RE = re.compile(r"^\s*ISRC\b", re.I)
+COPYRIGHT_NOTICE_RE = re.compile(r"未经授权|未经许可|著作权权利保留|版权所有|不得翻唱")
+# LRC 角色前缀（"女：" / "合：" / "（男）：" 等）：只剥离前缀、保留后面的歌词正文
+ROLE_PREFIX_RE = re.compile(r"^[（(【]?\s*(?:女|男|合|童|齐|和声|合唱)\s*[）)】]?\s*[：:]\s*")
 EMPTY_HINTS = ("纯音乐", "请欣赏", "暂无歌词", "无歌词", "没有歌词")
 
 
@@ -68,19 +80,42 @@ def clean_lines(raw_text, title="", artist=""):
         stripped = line.strip()
         if not stripped:
             continue
-        # 3) 首部「歌名 - 歌手」
-        if idx <= 2 and " - " in stripped:
+        # 3) 首部「歌名 - 歌手」；v2.2.0 兼容无空格连字符的「歌手-歌名」变体
+        #    （如「李紫昕-知己」）。追加长度约束：去掉歌名后剩余部分必须很短（像歌手名），
+        #    避免误剔除含连字符且恰好含歌名的正常歌词行。
+        if idx <= 2 and (" - " in stripped or "-" in stripped):
             line_norm = norm_text(stripped)
-            if (title_norm and title_norm in line_norm) or (core_title and core_title in line_norm):
+            header_hit = (title_norm and title_norm in line_norm) or (core_title and core_title in line_norm)
+            # 「歌名 - 歌手」沿用原口径（带空格连字符，无条件剔除）；
+            # 仅「歌手-歌名」这种无空格变体附加长度约束，避免误伤歌词行。
+            loose_ok = len(line_norm) - len(title_norm or core_title) <= 8 and len(stripped) < 40
+            if header_hit and (" - " in stripped or loose_ok):
                 removed.append({"line": stripped, "reason": "title-artist-header"})
                 continue
-        # 1) 「标签 : 值」制作信息行
+        # 1) 「标签 : 值」制作信息行（中文/混合标签）
         match = CREDIT_LINE_RE.match(stripped)
         if match:
             label = match.group(1).strip()
             if any(word in label for word in CREDIT_WORDS) and len(stripped) < 60:
                 removed.append({"line": stripped, "reason": "credit:" + label})
                 continue
+        # v2.2.0：英文/缩写标签的制作信息行（中文标签规则不覆盖）
+        if CREDIT_EN_LINE_RE.match(stripped) and len(stripped) < 60:
+            removed.append({"line": stripped, "reason": "credit-en"})
+            continue
+        # v2.2.0：无冒号的 ISRC 编号行与版权/授权声明行
+        if ISRC_LINE_RE.match(stripped) and len(stripped) < 60:
+            removed.append({"line": stripped, "reason": "isrc-no-colon"})
+            continue
+        if COPYRIGHT_NOTICE_RE.search(stripped) and len(stripped) < 60:
+            removed.append({"line": stripped, "reason": "copyright-notice"})
+            continue
+        # v2.2.0：剥离 LRC 角色前缀（保留歌词正文）；剥完为空则视为纯角色标记丢弃
+        before_role = stripped
+        stripped = ROLE_PREFIX_RE.sub("", stripped).strip()
+        if not stripped:
+            removed.append({"line": before_role, "reason": "role-only"})
+            continue
         # LRC 元数据标签已由 strip_lrc 处理；这里兜底处理带正文的标签行
         if LRC_META_LINE_RE.match(stripped):
             removed.append({"line": stripped, "reason": "lrc-meta"})

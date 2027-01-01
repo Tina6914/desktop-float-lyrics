@@ -185,7 +185,9 @@ def handle_run(req: dict) -> None:
         # L0 歌词库
         emit_stage(req_id, "source", f"读取歌词库：{title} {artist}", 0.02)
         t0 = time.time()
-        source_args = ["--title", title, "--artist", artist, "--duration-ms", str(duration_ms)]
+        # v2.2.0：透传原音频路径供版本一致性可选指纹校验（不改变 NDJSON 协议）
+        source_args = ["--title", title, "--artist", artist, "--duration-ms", str(duration_ms),
+                       "--audio-path", audio_path]
         if db_dir:
             source_args += ["--db-dir", db_dir]
         source = call_stage(req_id, "source", source_args)
@@ -208,7 +210,7 @@ def handle_run(req: dict) -> None:
             emit({"id": req_id, "type": "result", "payload": {
                 "audioPath": audio_path, "vocalsPath": "", "separateOk": False,
                 "durationMs": duration_ms, "searchOnly": True,
-                "source": source, "refLines": ref_lines,
+                "source": source, "versionCheck": source.get("checks") or {}, "refLines": ref_lines,
                 "cuts": [], "asrLines": [], "finalUnits": final_units,
                 "diagnostics": [], "stats": {"lines": len(final_units), "replaced": len(final_units)},
                 "timings": timings, "elapsed": round(time.time() - started, 1),
@@ -278,6 +280,7 @@ def handle_run(req: dict) -> None:
             "durationMs": duration_ms,
             "searchOnly": False,
             "source": source,
+            "versionCheck": source.get("checks") or {},
             "refLines": ref_lines,
             "cuts": cuts,
             "vadSegments": cuts_result.get("vadSegments") or [],

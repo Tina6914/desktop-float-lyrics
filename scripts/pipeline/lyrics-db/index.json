@@ -6,7 +6,161 @@
       "title": "平凡之路",
       "artist": "朴树",
       "durationMs": 302054,
-      "file": "平凡之路__朴树.json"
+      "file": "平凡之路__朴树.json",
+      "versionTag": "v2.1.0-ai-model-crosscheck",
+      "audioFingerprint": "f3b49f311b92d91a"
+    },
+    {
+      "title": "搁浅",
+      "artist": "周杰伦",
+      "durationMs": 240133,
+      "file": "搁浅__周杰伦.json",
+      "versionTag": "v2.2.0-multisource-crosscheck",
+      "audioFingerprint": "0fe18c6ae7fc980c"
+    },
+    {
+      "title": "知己 (国语版)",
+      "artist": "李紫昕",
+      "durationMs": 144720,
+      "file": "知己(国语版)__李紫昕.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "de62b3ca95e36c2c"
+    },
+    {
+      "title": "七里香",
+      "artist": "周杰伦",
+      "durationMs": 296226,
+      "file": "七里香__周杰伦.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "be50564e541ccf41"
+    },
+    {
+      "title": "青花瓷",
+      "artist": "周杰伦",
+      "durationMs": 237200,
+      "file": "青花瓷__周杰伦.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "ec1f26ed46c80d6c"
+    },
+    {
+      "title": "十年",
+      "artist": "陈奕迅",
+      "durationMs": 205539,
+      "file": "十年__陈奕迅.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "3ea9b39b04430e63"
+    },
+    {
+      "title": "浮夸",
+      "artist": "陈奕迅",
+      "durationMs": 283520,
+      "file": "浮夸__陈奕迅.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "4842e0508cc041e0"
+    },
+    {
+      "title": "海阔天空",
+      "artist": "BEYOND",
+      "durationMs": 326000,
+      "file": "海阔天空__BEYOND.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "178976f94c35f2bf"
+    },
+    {
+      "title": "光辉岁月",
+      "artist": "BEYOND",
+      "durationMs": 297546,
+      "file": "光辉岁月__BEYOND.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "cdf283f439dfbe79"
+    },
+    {
+      "title": "孤勇者",
+      "artist": "陈奕迅",
+      "durationMs": 256000,
+      "file": "孤勇者__陈奕迅.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "b6ae2c2e10983d75"
+    },
+    {
+      "title": "起风了",
+      "artist": "买辣椒也用券",
+      "durationMs": 323539,
+      "file": "起风了__买辣椒也用券.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "c62c00a7e7835731"
+    },
+    {
+      "title": "光年之外",
+      "artist": "邓紫棋",
+      "durationMs": 235505,
+      "file": "光年之外__邓紫棋.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "0ebc9efba6080e26"
+    },
+    {
+      "title": "倒数",
+      "artist": "邓紫棋",
+      "durationMs": 229333,
+      "file": "倒数__邓紫棋.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "d0bd5d16df42e7af"
+    },
+    {
+      "title": "星辰大海",
+      "artist": "黄霄雲",
+      "durationMs": 207857,
+      "file": "星辰大海__黄霄雲.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "2a53ab8f0a7cf4ee"
+    },
+    {
+      "title": "追梦赤子心",
+      "artist": "GALA",
+      "durationMs": 317400,
+      "file": "追梦赤子心__GALA.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "92128d1189a3450e"
+    },
+    {
+      "title": "吻别",
+      "artist": "张学友",
+      "durationMs": 303595,
+      "file": "吻别__张学友.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "81bdff9038866331"
+    },
+    {
+      "title": "凉凉",
+      "artist": "张碧晨、杨宗纬",
+      "durationMs": 333333,
+      "file": "凉凉__张碧晨、杨宗纬.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "5c841822c0f49f10"
+    },
+    {
+      "title": "北京欢迎你",
+      "artist": "华语群星",
+      "durationMs": 437426,
+      "file": "北京欢迎你__华语群星.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "b32f7adee66bf509"
+    },
+    {
+      "title": "等你下课",
+      "artist": "周杰伦",
+      "durationMs": 270000,
+      "file": "等你下课__周杰伦.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "cb43dba17a5f14ee"
+    },
+    {
+      "title": "小城夏天",
+      "artist": "LBI利比",
+      "durationMs": 173382,
+      "file": "小城夏天__LBI利比.json",
+      "versionTag": "v2.2.0-lrc-crosscheck",
+      "audioFingerprint": "832e373032fd8a72"
     }
   ]
 }

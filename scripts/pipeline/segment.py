@@ -1,4 +1,4 @@
-"""L1 短句切分（v2.1.0 歌词库驱动识别逻辑，T2 VAD 对齐，独立进程 / NDJSON）
+"""L1 短句切分（v2.1.0 歌词库驱动识别逻辑，T2 VAD 对齐；v2.2.0 T2.5 句内能量峰细分，独立进程 / NDJSON）
 
 用法：
   python -u segment.py --audio <vocals.wav|原音频> --lines <refLines.json> --out <cuts.json>
@@ -7,6 +7,11 @@ T2：在人声 wav 上用能量包络检测人声活跃段（纯 wave + numpy，
 把活跃段按序与 refLines 对齐（N 段 ↔ N 行，段数不足在段内按字符数比例补全），
 段边界直接作为每句短句的时间轴；不再用整段「字符比例摊分」的近似时间轴（实验漂移
 中位数 -4 行）。输出 cuts 单调、无重叠、end > start。
+
+v2.2.0 T2.5：段内需分出多行时，不再只用字符数比例，而是在比例边界附近用能量包络
+局部低谷（句间停顿）校正边界；只有低谷显著且不会破坏单调性时才采纳，否则回退比例切分。
+零新依赖、ASR 仍 off、5 分钟上限不变；cuts 契约与两条退化路径原样保留，
+align 增加可选细分标识（refine / refinedBoundaries）。
 
 result 事件：{type:'result', ok, cuts, vadSegments, align, elapsed}
 """
@@ -84,6 +89,7 @@ def detect_vad(data, rate):
             j += 1
         segments.append([i * hop / rate, j * hop / rate])
         i = j
+    # v2.2.0：返回帧能量包络供 T2.5 段内细分使用（不写进 result，避免 NDJSON 体积膨胀）
     return segments, {
         "threshold": round(threshold, 6),
         "noise": round(noise, 6),
@@ -91,7 +97,7 @@ def detect_vad(data, rate):
         "frameMs": 20,
         "frames": frames,
         "rawSegments": len(segments),
-    }
+    }, rms
 
 
 def char_weights(line):
@@ -115,12 +121,68 @@ def split_segment(seg, weights):
     return out
 
 
-def align_to_lines(segments, lines, duration):
-    """N 段 ↔ N 行：段多则合并间隔最小相邻段；段少则在段内按权重补全。"""
+def refine_boundaries(seg, weights, rms, frame_sec):
+    """T2.5：在字符数比例边界附近，用能量包络局部低谷校正句边界。
+
+    只采纳「显著低谷」（低于窗口均值 0.75 倍）且不会破坏单调性 / 越界的候选；
+    找不到就沿用比例边界。返回 (切分对, 采纳的低谷边界数)。
+    """
+    base = split_segment(seg, weights)
+    if rms is None or len(rms) < 8 or len(base) < 2:
+        return base, 0
+    start_f = max(0, int(seg[0] / frame_sec))
+    end_f = min(len(rms), int(seg[1] / frame_sec))
+    if end_f - start_f < 8:
+        return base, 0
+    smooth = np.convolve(rms[start_f:end_f], np.ones(5) / 5.0, mode="same")
+    span = seg[1] - seg[0]
+    # 校正窗口：最多 ±0.8s，且不超过段时长的 1/4
+    win = max(3, int(min(0.8, span / 4.0) / frame_sec))
+    bounds = []
+    refined = 0
+    for pair in base[:-1]:
+        edge = pair[1]
+        center = int((edge - seg[0]) / frame_sec)
+        lo = max(1, center - win)
+        hi = min(len(smooth) - 1, center + win)
+        if hi <= lo:
+            bounds.append(edge)
+            continue
+        local = smooth[lo:hi]
+        k = int(np.argmin(local)) + lo
+        cand = seg[0] + k * frame_sec
+        if smooth[k] < float(np.mean(local)) * 0.75 and seg[0] + 0.15 < cand < seg[1] - 0.15:
+            bounds.append(cand)
+            refined += 1
+        else:
+            bounds.append(edge)
+    # 强制单调递增、段内、每段最短 0.1s
+    cleaned = []
+    prev = seg[0]
+    remaining = len(bounds)
+    for idx, b in enumerate(bounds):
+        upper = seg[1] - 0.1 * (remaining - idx)
+        b = min(max(b, prev + 0.1), upper)
+        cleaned.append(b)
+        prev = b
+    out = []
+    cursor = seg[0]
+    for b in cleaned + [seg[1]]:
+        out.append([cursor, b])
+        cursor = b
+    return out, refined
+
+
+def align_to_lines(segments, lines, duration, rms=None, frame_sec=0.02):
+    """N 段 ↔ N 行：段多则合并间隔最小相邻段；段少则在段内按权重补全。
+
+    v2.2.0：段内多行时优先用 T2.5 能量低谷细分，退化时仍用字符数比例。
+    """
     n = len(lines)
     if not segments:
         cuts = proportional(lines, 0.0, duration or n * 4.0)
-        return cuts, {"mode": "no-vad-fallback", "vadSegments": 0, "lines": n}
+        return cuts, {"mode": "no-vad-fallback", "vadSegments": 0, "lines": n,
+                      "refine": "none", "refinedBoundaries": 0}
 
     segs = [list(s) for s in segments]
     while len(segs) > n:
@@ -136,9 +198,12 @@ def align_to_lines(segments, lines, duration):
         allocation[k] += 1
     weights = [char_weights(x) for x in lines]
     expanded = []
+    refined_total = 0
     cursor = 0
     for seg, count in zip(segs, allocation):
-        expanded.extend(split_segment(seg, weights[cursor : cursor + count]))
+        pairs, refined = refine_boundaries(seg, weights[cursor : cursor + count], rms, frame_sec)
+        expanded.extend(pairs)
+        refined_total += refined
         cursor += count
 
     cuts = []
@@ -147,7 +212,9 @@ def align_to_lines(segments, lines, duration):
         if end <= start:
             end = start + 0.1
         cuts.append({"i": i, "start": round(start, 2), "end": round(end, 2), "ref": line})
-    return cuts, {"mode": "vad-align", "vadSegments": len(segments), "lines": n, "allocation": allocation}
+    return cuts, {"mode": "vad-align", "vadSegments": len(segments), "lines": n,
+                  "allocation": allocation, "refine": "energy-peak" if refined_total else "proportional",
+                  "refinedBoundaries": refined_total}
 
 
 def proportional(lines, start, end):
@@ -185,13 +252,14 @@ def main():
         lines = load_lines(args.lines)
         if not lines:
             raise RuntimeError("refLines 为空，无法切分短句")
-        emit({"type": "stage", "stage": "segment", "message": "检测人声活跃段（T2 VAD 对齐）", "percent": 0.05})
+        emit({"type": "stage", "stage": "segment", "message": "检测人声活跃段（T2.5 VAD 对齐 + 句内能量峰细分）", "percent": 0.05})
         data, rate = read_wav_mono(args.audio)
         duration = args.duration_ms / 1000.0 if args.duration_ms else len(data) / rate
-        segments, vad_info = detect_vad(data, rate)
-        cuts, align = align_to_lines(segments, lines, duration)
+        segments, vad_info, rms = detect_vad(data, rate)
+        cuts, align = align_to_lines(segments, lines, duration, rms=rms, frame_sec=0.02)
         emit({"type": "log", "level": "info",
-              "message": "VAD 活跃段 %d 个，对齐为 %d 个短句（%s）" % (len(segments), len(cuts), align.get("mode"))})
+              "message": "VAD 活跃段 %d 个，对齐为 %d 个短句（%s，细分 %s / %d 个边界）"
+                         % (len(segments), len(cuts), align.get("mode"), align.get("refine"), align.get("refinedBoundaries", 0))})
         if args.out:
             with open(args.out, "w", encoding="utf-8", newline="\n") as handle:
                 json.dump({"cuts": cuts, "vadSegments": segments, "align": align}, handle, ensure_ascii=False, indent=2)

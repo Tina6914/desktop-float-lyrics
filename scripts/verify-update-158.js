@@ -684,6 +684,18 @@ function leftovers(dir) {
     /\.docx$/.test(f) ||
     /^完整修复方案-/.test(f);
   t('V10 改动全部落在允许范围内（更新链路 / 版本 / 测试脚本 + v1.9.9 r9 受控清单）', touched.every(inScope), touched.filter((f) => !inScope(f)).join(' | ') || '无越界文件');
+  // v2.2.0（P0-6 已批「按惯例维护 V10 白名单」）：本版是歌词库覆盖 / 版本一致性 / T2.5 时间轴版本，
+  // 新增与修改的业务文件全部落在 scripts/pipeline/ 下（py 与 lyrics-db/*.json），已被 'scripts/' 前缀放行，
+  // 因此白名单本身无需扩张；这里只加一条专项断言锁住裁定 ⑤「契约零改动」——
+  // 渲染层、js/ 业务模块、main.js / preload.js 不得出现在本版改动集，防串改内核不变。
+  t('V10 v2.2.0 业务改动只在 scripts/pipeline/ 且均为 py/json',
+    touched.filter((f) => f.indexOf('scripts/pipeline/') === 0).every((f) => /\.(py|json)$/.test(f))
+    && touched.some((f) => f.indexOf('scripts/pipeline/lyrics-db/') === 0),
+    touched.filter((f) => f.indexOf('scripts/pipeline/') === 0 && !/\.(py|json)$/.test(f)).join(','));
+  t('V10 v2.2.0 渲染层与 js/ 业务模块零改动（裁定 ⑤ 契约不变）',
+    ['main.js', 'preload.js'].every((f) => touched.indexOf(f) < 0)
+    && touched.every((f) => !/^(renderer\/|js\/)/.test(f)),
+    touched.filter((f) => /^(renderer\/|js\/)/.test(f)).join(','));
 
   /* ===== V14 v1.6.0 升级失败可感知（助手启动回执 / 安装结果闭环 / 手动兜底） ===== */
   lines.push('--- V14 升级失败可感知（v1.6.0） ---');
