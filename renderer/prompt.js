@@ -119,18 +119,22 @@ function buildInitialRows(segments) {
     const text = String(seg && seg.text != null ? seg.text : '').trim();
     if (!Number.isFinite(startMs) || startMs < 0) return;
     const parts = splitter ? splitter.splitLongText(text) : [text];
+    const safeEnd = Number.isFinite(endMs) && endMs > startMs ? endMs : startMs + 4000;
     if (parts.length <= 1) {
-      rows.push({ id: makeId(), group: gid++, role: 'main', startMs: Math.round(startMs), text });
+      // v2.1.0 F1：主音轨预览行恒带结束时间
+      rows.push({ id: makeId(), group: gid++, role: 'main', startMs: Math.round(startMs),
+        endMs: Math.round(safeEnd), text });
       return;
     }
     const weights = parts.map((p) => Math.max(1, splitter.countChars(p)));
     const total = weights.reduce((a, b) => a + b, 0);
-    const span = Number.isFinite(endMs) && endMs > startMs ? endMs - startMs : 0;
+    const span = safeEnd - startMs;
     let acc = 0;
-    parts.forEach((p) => {
+    parts.forEach((p, idx) => {
       const partStart = Math.round(startMs + (span * acc) / total);
       acc += Math.max(1, splitter.countChars(p));
-      rows.push({ id: makeId(), group: gid++, role: 'main', startMs: partStart, text: p });
+      const partEnd = idx === parts.length - 1 ? Math.round(safeEnd) : Math.round(startMs + (span * acc) / total);
+      rows.push({ id: makeId(), group: gid++, role: 'main', startMs: partStart, endMs: partEnd, text: p });
     });
   });
   return rows;
@@ -147,7 +151,9 @@ function buildInitialRowsFromAsrText(asrText) {
       if (!m) return;
       const startMs = Math.round(Number(m[1]) * 1000);
       if (!Number.isFinite(startMs) || startMs < 0) return;
-      rows.push({ id: makeId(), group: gid++, role: 'main', startMs, text: String(m[3] || '').trim() });
+      const endMs = Math.round(Number(m[2]) * 1000);
+      rows.push({ id: makeId(), group: gid++, role: 'main', startMs,
+        endMs: endMs > startMs ? endMs : startMs + 4000, text: String(m[3] || '').trim() });
     });
   return rows;
 }
@@ -155,14 +161,19 @@ function buildInitialRowsFromAsrText(asrText) {
 /**
  * 阶段 4-2：把缓存歌词单元反解为预览行
  * - 兼容两种单元结构：组结构（mainTrack / subTracks）与单音轨（仅 text/startMs/endMs）
- * - 主音轨仅在其「显式结束」（endExplicit）时携带 endMs，否则按无结束时间展示，
- *   与序列化 / 导入解析语义保持一致，避免把计算结果误当成显式结束时间
- * - 单音轨单元视为一条主音轨；endMs 有效且大于起始时间时才作为显式结束时间
+ * - v2.1.0（F1）：主音轨预览行**恒带结束时间**，与副音轨一致同时展示起止时间。
+ *   有效 endMs 优先；缺失/非法时取下一单元起始时间，再不济用 startMs + 4s 兜底，
+ *   保证预览、序列化、校验三处口径一致（importer.js 的「主音轨结束时间可选」仍保持向后兼容）。
+ * - 单音轨单元视为一条主音轨
  */
 function unitsToRows(units) {
   const rows = [];
   let gid = 0;
-  (units || []).forEach((u) => {
+  (units || []).forEach((u, uIndex) => {
+    const next = units[uIndex + 1];
+    const nextStartMs = next
+      ? Number(next.startMs != null ? next.startMs : (next.mainTrack || {}).startMs)
+      : NaN;
     if (!u || typeof u !== 'object') return;
     const hasGroup = u.mainTrack != null || (Array.isArray(u.subTracks) && u.subTracks.length > 0);
     if (hasGroup) {
@@ -170,8 +181,11 @@ function unitsToRows(units) {
       const mt = u.mainTrack;
       if (mt && Number.isFinite(Number(mt.startMs))) {
         const startMs = Math.round(Number(mt.startMs));
-        const endMs =
-          mt.endExplicit === true && Number.isFinite(Number(mt.endMs)) ? Math.round(Number(mt.endMs)) : null;
+        let endMs = Number.isFinite(Number(mt.endMs)) ? Math.round(Number(mt.endMs)) : null;
+        if (endMs == null || endMs <= startMs) {
+          endMs = Number.isFinite(nextStartMs) && nextStartMs > startMs
+            ? Math.round(nextStartMs) : startMs + 4000;
+        }
         rows.push({ id: makeId(), group, role: 'main', startMs, endMs, text: String(mt.text == null ? '' : mt.text) });
       }
       const subs = Array.isArray(u.subTracks) ? u.subTracks : [];
@@ -188,14 +202,34 @@ function unitsToRows(units) {
     const group = gid++;
     const startMs = Math.round(Number(u.startMs));
     const endRaw = Number(u.endMs);
-    const endMs = Number.isFinite(endRaw) && endRaw > startMs ? Math.round(endRaw) : null;
+    let endMs = Number.isFinite(endRaw) && endRaw > startMs ? Math.round(endRaw) : null;
+    if (endMs == null) {
+      endMs = Number.isFinite(nextStartMs) && nextStartMs > startMs
+        ? Math.round(nextStartMs) : startMs + 4000;
+    }
     rows.push({ id: makeId(), group, role: 'main', startMs, endMs, text: String(u.text == null ? '' : u.text) });
   });
   return rows;
 }
 
-// 阶段 4-2：确定导入弹窗初始预览行——优先本地缓存，其次结构化 ASR 分段，最后 ASR 文本兜底
+/**
+ * v2.1.0：逐句比对结果 → 预览行。每行是一条主音轨短句，恒带起止时间（F1）；
+ * 识别句 / 是否回填 / 时间轴由 renderImport 的摘要区展示，预览行文本恒取歌词库标准文本。
+ */
+function compareRowsToRows(compareRows) {
+  return (compareRows || []).map((r, i) => {
+    const startMs = Math.max(0, Math.round(Number(r.startMs) || 0));
+    let endMs = Math.round(Number(r.endMs) || 0);
+    if (!(endMs > startMs)) endMs = startMs + 4000;
+    return { id: makeId(), group: i, role: 'main', startMs, endMs, text: String(r.ref || '') };
+  });
+}
+
+// 确定初始预览行：v2.1.0 优先逐句比对结果，其次本地缓存，再结构化 ASR 分段，最后 ASR 文本兜底
 function buildInitialState(data) {
+  if (data && Array.isArray(data.compareRows) && data.compareRows.length) {
+    return compareRowsToRows(data.compareRows);
+  }
   if (data && Array.isArray(data.cacheUnits) && data.cacheUnits.length) {
     const fromCache = unitsToRows(data.cacheUnits);
     if (fromCache.length) return fromCache;
@@ -379,8 +413,10 @@ function serializeRows(rows) {
     const g = groups.get(k);
     const out = [];
     if (g.main) {
-      const mainEnd = g.main.endMs != null ? ` [${formatClockMs(g.main.endMs)}]` : '';
-      out.push(`主音轨 [${formatClockMs(g.main.startMs)}] ${g.main.text}${mainEnd}`);
+      // v2.1.0 F1：主音轨恒输出结束时间，与预览展示一致
+      const mainEndMs = g.main.endMs != null && g.main.endMs > g.main.startMs
+        ? g.main.endMs : g.main.startMs + 4000;
+      out.push(`主音轨 [${formatClockMs(g.main.startMs)}] ${g.main.text} [${formatClockMs(mainEndMs)}]`);
     }
     g.subs.sort((a, b) => a.startMs - b.startMs);
     for (const s of g.subs) {
@@ -402,11 +438,8 @@ function validateRows(rows) {
     const label = `第 ${i + 1} 行（${r.role === 'main' ? '主音轨' : '副音轨'}）`;
     if (!r.text || !r.text.trim()) messages.push(`${label}缺少歌词文本`);
     if (!Number.isFinite(r.startMs) || r.startMs < 0) messages.push(`${label}起始时间非法`);
-    if (r.role === 'sub') {
-      if (!Number.isFinite(r.endMs) || r.endMs <= r.startMs) messages.push(`${label}结束时间必须大于起始时间`);
-    } else if (r.endMs != null && (!Number.isFinite(r.endMs) || r.endMs <= r.startMs)) {
-      messages.push(`${label}结束时间必须大于起始时间`);
-    }
+    // v2.1.0（F1）：主音轨与副音轨一律要求有效结束时间，且必须大于起始时间
+    if (!Number.isFinite(r.endMs) || r.endMs <= r.startMs) messages.push(`${label}结束时间必须大于起始时间`);
   });
   return messages;
 }
@@ -428,35 +461,21 @@ function validateRowTimes() {
     }
     r.startMs = startMs;
     const endText = (r.endText != null ? r.endText : r.endMs != null ? formatClockMs(r.endMs) : '').trim();
-    if (r.role === 'sub') {
-      if (!endText) {
-        messages.push(`${label}副音轨必须提供结束时间`);
-        return;
-      }
-      const endMs = parseClockMs(endText);
-      if (endMs === null) {
-        messages.push(`${label}结束时间格式非法，需形如 00:00:00.00`);
-        return;
-      }
-      if (endMs <= startMs) {
-        messages.push(`${label}结束时间必须大于起始时间`);
-        return;
-      }
-      r.endMs = endMs;
-    } else if (endText) {
-      const endMs = parseClockMs(endText);
-      if (endMs === null) {
-        messages.push(`${label}结束时间格式非法，需形如 00:00:00.00`);
-        return;
-      }
-      if (endMs <= startMs) {
-        messages.push(`${label}结束时间必须大于起始时间`);
-        return;
-      }
-      r.endMs = endMs;
-    } else {
-      r.endMs = null;
+    // v2.1.0（F1）：主音轨结束时间不再可空，与副音轨同一套校验
+    if (!endText) {
+      messages.push(`${label}必须提供结束时间`);
+      return;
     }
+    const endMs = parseClockMs(endText);
+    if (endMs === null) {
+      messages.push(`${label}结束时间格式非法，需形如 00:00:00.00`);
+      return;
+    }
+    if (endMs <= startMs) {
+      messages.push(`${label}结束时间必须大于起始时间`);
+      return;
+    }
+    r.endMs = endMs;
   });
   return messages;
 }
@@ -635,9 +654,8 @@ function onTimeInput(rowId, which, input) {
   target.endText = input.value;
   const trimmed = input.value.trim();
   if (!trimmed) {
-    target.endMs = null;
-    input.classList.remove('invalid');
-    showErrors([]);
+    // v2.1.0（F1）：主/副音轨结束时间均不允许留空，标红提示且不改原值
+    markTimeInvalid(input, target, '必须提供结束时间，需形如 HH:MM:SS.xx');
     return;
   }
   const ms = parseClockMs(trimmed);
@@ -671,9 +689,9 @@ function onTimeBlur(rowId, which, input) {
       target.endText = input.value;
     }
   } else {
-    input.value = '';
-    target.endText = '';
-    target.endMs = null;
+    // v2.1.0（F1）：结束时间不允许留空，失焦恢复为当前有效值
+    input.value = formatClockMs(target.endMs != null ? target.endMs : target.startMs + 4000);
+    target.endText = input.value;
   }
 }
 
@@ -685,7 +703,21 @@ function previewIndexLabel(n) {
   return `(${n})`;
 }
 
+/** v2.1.0（F1）：保证每条主音轨行都有有效结束时间。
+ *  右侧导入片段仍兼容 importer.js「主音轨结束时间可选」语义，进入预览时补齐为
+ *  下一条主音轨起始时间或 +4s，使起始 / 结束时间始终同时可见。 */
+function ensureMainEndMs(rows) {
+  const mains = rows.filter((r) => r.role === 'main').sort((a, b) => a.startMs - b.startMs);
+  rows.forEach((r) => {
+    if (r.role !== 'main') return;
+    if (Number.isFinite(r.endMs) && r.endMs > r.startMs) return;
+    const next = mains.find((x) => x.startMs > r.startMs);
+    r.endMs = next ? Math.round(next.startMs) : Math.round(r.startMs) + 4000;
+  });
+}
+
 function renderPreview() {
+  ensureMainEndMs(editor.rows);
   const list = els.previewList;
   list.replaceChildren();
   updatePreviewCount();
@@ -732,8 +764,10 @@ let lastGroup = null;
     endInput.className = 'prow-time-input prow-time-end';
     endInput.type = 'text';
     endInput.spellcheck = false;
-    endInput.placeholder = row.role === 'sub' ? '结束 00:00:00.00' : '结束(可空)';
-    endInput.value = row.endText != null ? row.endText : row.endMs != null ? formatClockMs(row.endMs) : '';
+    // v2.1.0（F1）：主音轨与副音轨同样展示结束时间，不再留空
+    endInput.placeholder = '结束 00:00:00.00';
+    endInput.value = row.endText != null ? row.endText
+      : formatClockMs(row.endMs != null && row.endMs > row.startMs ? row.endMs : row.startMs + 4000);
     endInput.dataset.id = String(row.id);
     endInput.addEventListener('input', () => onTimeInput(row.id, 'end', endInput));
     endInput.addEventListener('blur', () => onTimeBlur(row.id, 'end', endInput));
@@ -776,12 +810,23 @@ let lastGroup = null;
 function renderImport(data) {
   const sameMode = currentMode === 'import';
   currentMode = 'import';
-  els.windowTitle.textContent = '手动导入歌词（双栏编辑）';
   els.confirmView.hidden = true;
   els.importView.hidden = false;
-  els.importMeta.textContent =
-    `ASR ${data.asrSentenceCount} 句 / 标准文本 ${data.stdSentenceCount} 句 · ${data.reason || ''}｜` +
-    buildSearchSummary(data);
+  // v2.1.0：带 compareRows 时本页即「逐句比对结果」视图（歌词句 / 识别句 / 是否回填 / 时间轴）
+  const compareRows = Array.isArray(data.compareRows) ? data.compareRows : [];
+  if (compareRows.length) {
+    const replaced = compareRows.filter((r) => r.replaced !== false).length;
+    const withAsr = compareRows.filter((r) => r.asr).length;
+    els.windowTitle.textContent = '逐句比对结果（双栏编辑）';
+    els.importMeta.textContent =
+      `歌词库 ${compareRows.length} 句 · 识别 ${withAsr} 句 · 回填 ${replaced} 句｜` +
+      `每行同时展示起始 / 结束时间；文本恒取歌词库标准文本（ASR 文本仅作比对信号）`;
+  } else {
+    els.windowTitle.textContent = '手动导入歌词（双栏编辑）';
+    els.importMeta.textContent =
+      `ASR ${data.asrSentenceCount} 句 / 标准文本 ${data.stdSentenceCount} 句 · ${data.reason || ''}｜` +
+      buildSearchSummary(data);
+  }
 
   // 数据重复到达（如 ready 与 open 各推一次）时不重置用户正在进行的编辑
   if (sameMode) return;
@@ -900,31 +945,19 @@ function addRowFromForm() {
     return;
   }
   const endRaw = els.addEnd.value.trim();
-  let endMs = null;
-  if (role === 'sub') {
-    if (!endRaw) {
-      setAddHint('副音轨必须提供结束时间');
-      return;
-    }
-    endMs = parseClockMs(endRaw);
-    if (endMs === null) {
-      setAddHint('结束时间格式非法，需形如 00:00:00.00');
-      return;
-    }
-    if (endMs <= startMs) {
-      setAddHint('副音轨结束时间必须大于起始时间');
-      return;
-    }
-  } else if (endRaw) {
-    endMs = parseClockMs(endRaw);
-    if (endMs === null) {
-      setAddHint('结束时间格式非法，需形如 00:00:00.00');
-      return;
-    }
-    if (endMs <= startMs) {
-      setAddHint('主音轨结束时间必须大于起始时间');
-      return;
-    }
+  // v2.1.0（F1）：主音轨与副音轨一样必须提供结束时间，预览行恒同时展示起止时间
+  if (!endRaw) {
+    setAddHint(`${role === 'sub' ? '副音轨' : '主音轨'}必须提供结束时间`);
+    return;
+  }
+  const endMs = parseClockMs(endRaw);
+  if (endMs === null) {
+    setAddHint('结束时间格式非法，需形如 00:00:00.00');
+    return;
+  }
+  if (endMs <= startMs) {
+    setAddHint(`${role === 'sub' ? '副音轨' : '主音轨'}结束时间必须大于起始时间`);
+    return;
   }
   const text = els.addText.value.trim();
   if (!text) {

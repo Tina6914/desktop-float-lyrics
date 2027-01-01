@@ -1,3 +1,17 @@
+## v2.1.0
+
+### ✨ 歌词库驱动识别逻辑整体更换（含主音轨起止时间预览）
+
+- **现象与裁定**：现有「识别」= 多源歌词搜索 → ASR 文本相似度准入门槛（0.35）→ `aligner.align` 字粒度对齐 → `sentencesSame` 句数一致性判定 → 不一致弹手动导入。方言 / 拟声段被 VAD 与低置信过滤整段丢弃（2.0.0 基线 `0251` 直跑 ASR 报「未识别到任何有效句子」），空耳文本又会因字符集相似度被误拒歌词源。按用户裁定「完全更换产品现有的识别逻辑」，7 项全部取推荐值：**A 发布侧 AI 大模型预生成歌词库随包分发 / T2 VAD 时间轴 / 含标点字面比对且文本恒取歌词库 / 端到端 5 分钟上限且 ASR 可降级 / 版本号 2.1.0 且 2.0.0「方案 A」正式废弃 / 不留旧链路特性开关 / 随包分发并支持增量更新**。
+- **新架构（L0→L4，编排仍在 `worker.py`，NDJSON 协议不变）**：`L0 歌词库 → L1 短句切分 → L2 逐句识别 → L3 比对回填 → L4 finalUnits → 缓存 / 悬浮窗`。`finalUnits` 保持 `{index,text,startMs,endMs,charCount,matchedChars}` 契约不变，故 `js/lyrics-cache.js`、`js/importer.js`、`renderer/renderer.js` 与整个更新链路零改动。
+- **新增模块**：`credits.py`（剔除作词 / 作曲 / 编曲等元数据与 LRC 标签、前奏尾声）、`lyrics-source.py`（随包库命中 + 客户端三源兜底，替换 ASR 相似度准入）、`segment.py`（T2：VAD 人声活跃段按序与歌词行对齐生成 cuts）、`compare.py`（逐句比对、一字不符即回填、产出 finalUnits）；随包数据 `scripts/pipeline/lyrics-db/index.json` + `平凡之路__朴树.json`（AI 大模型多源检索交叉核对后清洗定稿的 58 行标准短句）。`package.json` 的 `extraResources` 增加 `**/*.json`，保证数据文件真正随包并进入增量清单。
+- **重写模块**：`worker.py` 改为 `source → separate → segment → transcribe(可选) → compare` 五阶段，ASR 阶段失败 / 预算耗尽一律降级继续；`transcribe.py` 改为一次加载模型、逐短句识别、去掉 `initial_prompt` 与 `vad_filter`、numpy 切片不落盘；`js/pipeline.js` 直接消费 `finalUnits`，删除 `aligner.align` / `sentencesSame` / `NEED_IMPORT`，`STAGE_TEXT` 改六阶段、硬超时 30 分钟→**5 分钟**、`ASR_MODE=off`。
+- **收缩与停用**：`lyrics.py` 删 `pick_verified_candidate` / `text_similarity` 的 ASR 相似度准入，改 `pick_first_usable_text`；`js/settings.js` 删除 `lyricsSimilarityThreshold` 并在 load / save / set 三处迁移死字段，`DEFAULTS` 8 键→7 键；停用 `js/aligner.js`、`js/lyrics-split.js`（保留文件不再引用）。
+- **F1 主音轨起止时间**：预览页主音轨行与副音轨一样**同时展示起始与结束时间**；行模型 `unitsToRows` / 单音轨单元恒带 `endMs`，渲染、序列化、校验、新增行表单、列头文案同步；`importer.js` 导入格式「结束时间可选」语义保持向后兼容，进入预览时由 `ensureMainEndMs` 补齐。
+- **护栏维护**：`verify-close-14`（DEFAULTS 7 键 + 迁移断言）、`verify-settings-migrate-188`（第三个死字段）、`verify-update-158` V10（放行 `-整体更换方案.md`）；新增 `测试文件夹/verify-210.js` 41 条。编辑工具把混合行尾统一为 LF 导致整份重写 diff，已按 HEAD 为基底对齐还原。
+- **验收（按新规则只做受影响模块的定向回归，不跑全量）**：`verify-210.js` **41/0**；本次维护过的 `verify-close-14` / `verify-settings-migrate-188` / `verify-update-158`（155/0）`total=3 bad=0`；`sim-user-210.js` 真实状态机 + 真实 worker + 独立临时 userData **19/0**；`sim-user-210-ui.js` 真实 Electron 窗口 **9/0**（F1：58/58 行主音轨起止时间同时可见、清空结束时间后确认被拦下、提交 58 行均带 `[结束]`）；默认路径端到端 **1.0 s** 出 58 句、22 个 VAD 段，首句 `[12.30,16.26]` / 末句 `[294.60,296.84]`；ASR full 预算降级 63.3 s / 失败降级 15.7 s 均成功；多曲抽检 4 首经 lrclib 兜底无崩溃。真实 userData 只读、未写入。
+- **已知边界**：最终展示文本恒取歌词库，故方言 / 拟声段的 ASR 结果不再进入展示（不产生汉字空耳），但歌词库与音频版本不一致时错误文本会被固化；歌词库目前仅《平凡之路》1 首，其余曲目走客户端三源兜底；时间轴由 VAD 段对齐、未做字级真值标注，跨句 / 串句仍可能存在。这些留待后续版本评估提升，本版不扩歌词库覆盖、不升时间轴方案。
+
 ## v1.9.10
 
 ### ✨ 识别预览页与修改预览页序号统一为括号数字

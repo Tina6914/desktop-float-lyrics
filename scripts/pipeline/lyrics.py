@@ -1,11 +1,15 @@
-﻿"""多源歌词搜索与校验（阶段 2 需求 2）
+﻿"""多源歌词搜索与校验（v2.1.0：降为客户端兜底获取器）
 
 源顺序：酷狗（通用网页源） -> lrclib -> 网易云（兜底）
 每个源拿到的候选都要通过：
   1) 歌名相似度校验（含同名歌曲过滤）
   2) 歌手相似度校验（容错同音/形近字，例如 毛量 / 毛亮）
   3) 时长接近度加权（若已知音频时长）
-ASR 完成后还要做 4) 文本相似度校验，未达阈值视为该源匹配失败，继续下一个源。
+
+v2.1.0 变更：识别逻辑改为「歌词库驱动」，权威歌词库由 lyrics-source.py 从随包数据文件
+读取（发布侧 AI 大模型预生成），本模块三源仅作兜底。**原「ASR 文本相似度准入门槛」
+（text_similarity / pick_verified_candidate）已删除**——不再用 ASR 文本决定采用哪个歌词源；
+歌词源可信度改由歌名 / 歌手 / 时长 + 行数合理性校验，逐句匹配率只写诊断日志。
 """
 
 import base64
@@ -192,15 +196,6 @@ def filter_prelude_outro(text: str) -> Tuple[str, List[str]]:
         else:
             kept.append(stripped)
     return "\n".join(kept), removed
-
-
-def text_similarity(lyric_text: str, asr_text: str) -> float:
-    lyric_chars = set(norm_text(lyric_text))
-    asr_chars = set(norm_text(asr_text))
-    if not lyric_chars or not asr_chars:
-        return 0.0
-    covered = len(lyric_chars & asr_chars) / len(lyric_chars)
-    return round(covered, 4)
 
 
 # ---------------- 酷狗（通用源，HTTP 更稳定） ----------------
@@ -485,36 +480,20 @@ def fetch_lyric_text(candidate: Dict) -> str:
     return clean_credits(text, candidate.get("songTitle", ""))
 
 
-def pick_verified_candidate(candidates: List[Dict], asr_text: str, threshold: float) -> Dict:
-    """按源顺序逐条做文本相似度校验，返回第一个通过的候选。"""
+def pick_first_usable_text(candidates: List[Dict]) -> Dict:
+    """v2.1.0 兜底：按源顺序取第一个可用正文，**不做 ASR 文本相似度准入**。
+
+    返回的 plainText 仍需交由 credits.clean_lines 统一清洗后才成为 refLines。
+    """
     trace = []
     for cand in candidates:
         text = fetch_lyric_text(cand)
         if not is_usable_text(text):
-            trace.append({"source": cand["source"], "title": cand.get("songTitle"), "similarity": 0.0, "result": "no_text"})
+            trace.append({"source": cand["source"], "title": cand.get("songTitle"), "result": "no_text"})
             continue
         filtered, removed = filter_prelude_outro(text)
         if not is_usable_text(filtered):
-            trace.append({"source": cand["source"], "title": cand.get("songTitle"), "similarity": 0.0, "result": "empty_after_filter"})
+            trace.append({"source": cand["source"], "title": cand.get("songTitle"), "result": "empty_after_filter"})
             continue
-        sim = text_similarity(filtered, asr_text)
-        passed = sim >= threshold
-        trace.append(
-            {
-                "source": cand["source"],
-                "title": cand.get("songTitle"),
-                "artist": cand.get("songArtist"),
-                "similarity": sim,
-                "result": "accepted" if passed else "low_similarity",
-            }
-        )
-        if passed:
-            return {
-                "accepted": True,
-                "candidate": cand,
-                "plainText": filtered,
-                "rawText": text,
-                "removedLines": removed,
-                "similarity": sim,
-            }
+        return {"accepted": True, "candidate": cand, "plainText": filtered, "removedLines": removed}
     return {"accepted": False, "trace": trace}

@@ -28,7 +28,8 @@ const DEFAULTS = {
   whisperModel: 'small',
   libraryPath: '',
   separateVocals: true,
-  lyricsSimilarityThreshold: 0.35,
+  // v2.1.0：识别逻辑改为歌词库驱动，原「ASR 文本相似度准入门槛」已废弃，
+  // 该字段不再出现在 DEFAULTS；旧配置中的残留值在 load/save 时清理（不回写用户数据以外的内容）
   announceUnknownLibrary: false,
   // v1.4：关闭窗口行为。tray=最小化到托盘（默认，保持原有逻辑），exitApp=完全退出程序
   closeWindowAction: 'tray',
@@ -117,6 +118,8 @@ if (parsed && typeof parsed === 'object') {
         // v1.8.8（N4）：两个已废弃的更新源死字段不再允许驻留（旧版本写进过用户配置）
         delete this.data.updateSourceUrl;
         delete this.data.updateSourceDir;
+        // v2.1.0：歌词库驱动识别逻辑不再使用 ASR 文本相似度阈值（配置迁移）
+        delete this.data.lyricsSimilarityThreshold;
       }
     } catch (_) {
       this.data = Object.assign({}, DEFAULTS);
@@ -129,6 +132,8 @@ save() {
       // v1.8.8（N4）：写盘前兜底剔除两个废弃更新源字段，避免旧字段永久驻留
       delete this.data.updateSourceUrl;
       delete this.data.updateSourceDir;
+      // v2.1.0：写盘前同样剔除已废弃的相似度阈值字段
+      delete this.data.lyricsSimilarityThreshold;
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
       fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2), 'utf8');
     } catch (err) {
@@ -158,6 +163,8 @@ save() {
     let next = value;
     // v1.5.8 纠偏（r92）：更新源已从可写配置中移除，写入请求直接忽略（不落盘、不改用户文件）
     if (key === 'updateSourceUrl' || key === 'updateSourceDir') return '';
+    // v2.1.0：ASR 相似度阈值已废弃，写入请求同样忽略
+    if (key === 'lyricsSimilarityThreshold') return '';
     if (key === 'closeWindowAction') next = normalizeCloseWindowAction(value);
     else if (key === 'updateCheckEnabled') next = normalizeUpdateCheckEnabled(value);
     this.data[key] = next;

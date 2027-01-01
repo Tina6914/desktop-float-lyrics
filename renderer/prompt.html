@@ -25,7 +25,7 @@
         <button class="btn ghost" id="btnLyricsOnly">仅获取歌词</button>
         <button class="btn primary" id="btnYes">是</button>
       </div>
-      <p class="hint" id="confirmHint">「否」不做任何处理；「仅获取歌词」只执行歌词搜索与清洗，跳过人声分离、ASR 和对齐；「是」执行完整流程（搜索 → 人声分离 → ASR → 对齐）。</p>
+      <p class="hint" id="confirmHint">「否」不做任何处理；「仅获取歌词」只读取并清洗歌词库（近似时间轴），跳过音频侧；「是」执行完整流程（歌词库 → 人声分离 → 短句切分 → 逐句比对回填）。</p>
     </section>
 
     <section class="view view-import" id="importView" hidden>
@@ -36,7 +36,7 @@
         <div class="editor-col preview-col">
           <div class="col-head">
             <span class="col-title">标准格式预览</span>
-            <span class="col-sub">改时间 / 改文字 / 删除 / 新增 · 可粘贴歌词</span>
+            <span class="col-sub">改起止时间 / 改文字 / 删除 / 新增 · 可粘贴歌词</span>
             <span class="col-count" id="previewCount">0 行</span>
           </div>
 
@@ -47,7 +47,7 @@
               <option value="sub">副音轨</option>
             </select>
             <input class="add-time" id="addStart" type="text" spellcheck="false" placeholder="起始 00:00:00.00" />
-            <input class="add-time" id="addEnd" type="text" spellcheck="false" placeholder="结束(可空)" />
+            <input class="add-time" id="addEnd" type="text" spellcheck="false" placeholder="结束 00:00:00.00" />
             <input class="add-text" id="addText" type="text" spellcheck="false" placeholder="歌词文本" />
             <button class="mini-add ok" id="btnAddConfirm" type="button">加入</button>
             <button class="mini-add" id="btnAddCancel" type="button">取消</button>
@@ -83,8 +83,7 @@
     </section>
   </div>
 
-  <!-- v1.9.9：预览行按字数拆长句，与主进程共用一份规则（js/lyrics-split.js） -->
-  <script src="../js/lyrics-split.js"></script>
+  <!-- v2.1.0：歌词库本身即短句，停用 js/lyrics-split.js 长句拆分；预览行来自逐句比对结果 -->
   <script src="prompt.js"></script>
 </body>
 </html>

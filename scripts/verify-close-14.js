@@ -115,12 +115,16 @@ t(
 t('D 设置窗口三件套在打包 files 覆盖内', (pkg.build.files || []).includes('renderer/**/*') && ['settings.html', 'settings.css', 'settings.js'].every((f) => fs.existsSync(path.join(ROOT, 'renderer', f))));
 const { DEFAULTS } = require('../js/settings');
 t(
-  // v1.5.8 纠偏（r92）：更新源不再是配置项，DEFAULTS 已删除 updateSourceUrl —— 既有 7 项全部保留，
-  // 更新侧只剩「自动检查更新」一个开关字段，合计 8 项
-  'D 既有设置字段全部保留，更新侧只剩自动检查开关',
-  ['autoPipeline', 'whisperModel', 'libraryPath', 'separateVocals', 'lyricsSimilarityThreshold', 'announceUnknownLibrary', 'closeWindowAction', 'updateCheckEnabled'].every((k) => Object.prototype.hasOwnProperty.call(DEFAULTS, k)) &&
-    Object.keys(DEFAULTS).length === 8 &&
-    !Object.prototype.hasOwnProperty.call(DEFAULTS, 'updateSourceUrl'),
+  // v1.5.8 纠偏（r92）：更新源不再是配置项，DEFAULTS 已删除 updateSourceUrl。
+  // v2.1.0（歌词库驱动识别逻辑，已批）：ASR 文本相似度准入门槛废弃，
+  // lyricsSimilarityThreshold 从 DEFAULTS 删除并在 load/save 迁移清理；既有 7 项全部保留，
+  // 更新侧只剩「自动检查更新」一个开关字段，合计 7 项。
+  'D 既有设置字段全部保留，更新侧只剩自动检查开关（v2.1.0 相似度阈值已迁移）',
+  ['autoPipeline', 'whisperModel', 'libraryPath', 'separateVocals', 'announceUnknownLibrary', 'closeWindowAction', 'updateCheckEnabled'].every((k) => Object.prototype.hasOwnProperty.call(DEFAULTS, k)) &&
+    Object.keys(DEFAULTS).length === 7 &&
+    !Object.prototype.hasOwnProperty.call(DEFAULTS, 'updateSourceUrl') &&
+    !Object.prototype.hasOwnProperty.call(DEFAULTS, 'lyricsSimilarityThreshold') &&
+    /delete this\.data\.lyricsSimilarityThreshold;/.test(settingsSrc),
   Object.keys(DEFAULTS).join(',')
 );
 

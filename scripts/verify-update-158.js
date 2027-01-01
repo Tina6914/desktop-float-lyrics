@@ -679,6 +679,8 @@ function leftovers(dir) {
     /-工作文档\.md$/.test(f) ||
     /-改动清单与测试计划\.md$/.test(f) ||
     /-诊断与修复方案\.md$/.test(f) ||
+    // v2.1.0：识别逻辑整体更换方案等「-方案.md」同属过程物料，按后缀放行
+    /-整体更换方案\.md$/.test(f) ||
     /\.docx$/.test(f) ||
     /^完整修复方案-/.test(f);
   t('V10 改动全部落在允许范围内（更新链路 / 版本 / 测试脚本 + v1.9.9 r9 受控清单）', touched.every(inScope), touched.filter((f) => !inScope(f)).join(' | ') || '无越界文件');

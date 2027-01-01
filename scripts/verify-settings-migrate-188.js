@@ -3,6 +3,9 @@
 /**
  * v1.8.8 自测（N4）：settings 死字段剔除。
  * 旧 settings.json 含 updateSourceUrl / updateSourceDir → 加载后 get 为空、save 后两键消失、其余键不变。
+ * v2.1.0（歌词库驱动识别逻辑，已批）：ASR 相似度准入门槛废弃，
+ * lyricsSimilarityThreshold 成为第三个被迁移清理的死字段（load / save / set 三处），
+ * DEFAULTS 由 8 键收敛为 7 键；本护栏按新口径维护，仍检查「其余键不变」。
  * 运行：node scripts/verify-settings-migrate-188.js
  */
 
@@ -26,6 +29,7 @@ const t = (name, ok, extra) => {
 /* 1) DEFAULTS 不含两个死字段 */
 t('DEFAULTS 不含 updateSourceUrl', !Object.prototype.hasOwnProperty.call(DEFAULTS, 'updateSourceUrl'));
 t('DEFAULTS 不含 updateSourceDir', !Object.prototype.hasOwnProperty.call(DEFAULTS, 'updateSourceDir'));
+t('v2.1.0 DEFAULTS 不含 lyricsSimilarityThreshold', !Object.prototype.hasOwnProperty.call(DEFAULTS, 'lyricsSimilarityThreshold'));
 
 /* 2) 旧配置含两死字段 + 正常键 + 未知历史键 */
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dfl-188-settings-'));
@@ -52,7 +56,7 @@ const all1 = store.all();
 t('load 后内存里已没有两死字段', !('updateSourceUrl' in all1) && !('updateSourceDir' in all1));
 t('正常键值保留：autoPipeline=false', all1.autoPipeline === false, all1.autoPipeline);
 t('正常键值保留：whisperModel=medium', all1.whisperModel === 'medium', all1.whisperModel);
-t('正常键值保留：lyricsSimilarityThreshold=0.35', all1.lyricsSimilarityThreshold === 0.35, all1.lyricsSimilarityThreshold);
+t('v2.1.0 废弃字段 load 后已清理', !('lyricsSimilarityThreshold' in all1), all1.lyricsSimilarityThreshold);
 t('未知历史键保留', all1.legacyUnknownKey === 'keep-me', all1.legacyUnknownKey);
 
 /* 3) save 后文件里两死字段消失，其余键值不变 */
@@ -62,15 +66,17 @@ t('save 后文件不含 updateSourceUrl', !('updateSourceUrl' in saved));
 t('save 后文件不含 updateSourceDir', !('updateSourceDir' in saved));
 let sameOthers = true;
 const mismatches = [];
+const DEAD_KEYS = ['updateSourceUrl', 'updateSourceDir', 'lyricsSimilarityThreshold'];
 for (const k of Object.keys(oldData)) {
-  if (k === 'updateSourceUrl' || k === 'updateSourceDir') continue;
+  if (DEAD_KEYS.indexOf(k) >= 0) continue;
   if (saved[k] !== oldData[k]) {
     sameOthers = false;
     mismatches.push(k + ': ' + JSON.stringify(saved[k]) + ' vs ' + JSON.stringify(oldData[k]));
   }
 }
-t('除两死字段外其余键值逐一不变', sameOthers, mismatches.join('；'));
-t('其它键数量 = 原 11 键 - 2 死键 = 9', Object.keys(saved).length === 9, Object.keys(saved).length);
+t('除三个死字段外其余键值逐一不变', sameOthers, mismatches.join('；'));
+t('save 后不含废弃相似度阈值', !('lyricsSimilarityThreshold' in saved));
+t('其它键数量 = 原 11 键 - 3 死键 = 8', Object.keys(saved).length === 8, Object.keys(saved).length);
 
 /* 4) 纯正常配置：加载/保存幂等，不新增键、不改值 */
 const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'dfl-188-settings2-'));
@@ -80,7 +86,6 @@ const good = {
   whisperModel: 'small',
   libraryPath: '',
   separateVocals: true,
-  lyricsSimilarityThreshold: 0.35,
   announceUnknownLibrary: false,
   closeWindowAction: 'tray',
   updateCheckEnabled: true,
@@ -89,7 +94,7 @@ fs.writeFileSync(file2, JSON.stringify(good, null, 2), 'utf8');
 const store2 = new SettingsStore(dir2);
 store2.save();
 const saved2 = JSON.parse(fs.readFileSync(file2, 'utf8'));
-t('正常配置 save 后键集合不变（8 键）', Object.keys(saved2).length === 8 && JSON.stringify(saved2) === JSON.stringify(good));
+t('正常配置 save 后键集合不变（v2.1.0 为 7 键）', Object.keys(saved2).length === 7 && JSON.stringify(saved2) === JSON.stringify(good));
 store2.load();
 t('再次 load 不产生死字段', store2.get('updateSourceUrl') === '' && !('updateSourceUrl' in store2.all()));
 
@@ -102,10 +107,14 @@ fs.writeFileSync(
   'utf8'
 );
 const store3 = new SettingsStore(dir3);
+// v2.1.0：废弃字段的写入请求应被忽略，不落盘、也不进入内存
 store3.set('lyricsSimilarityThreshold', 0.5);
+t('v2.1.0 set 废弃字段不进入内存', !('lyricsSimilarityThreshold' in store3.all()));
+store3.set('announceUnknownLibrary', true);
 const saved3 = JSON.parse(fs.readFileSync(file3, 'utf8'));
 t('set 后写盘不含两死键', !('updateSourceUrl' in saved3) && !('updateSourceDir' in saved3));
-t('set 的新值已落盘', saved3.lyricsSimilarityThreshold === 0.5);
+t('set 的新值已落盘', saved3.announceUnknownLibrary === true);
+t('v2.1.0 set 后写盘不含废弃相似度阈值', !('lyricsSimilarityThreshold' in saved3));
 
 /* 清理 */
 for (const d of [dir, dir2, dir3]) {
