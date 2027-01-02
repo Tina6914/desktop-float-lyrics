@@ -135,7 +135,17 @@ body {
   min-width: 0;
   white-space: nowrap;
   overflow: hidden; /* v1.1：超长句改单行滚动，不再用省略号截断 */
-  transition: color 0.16s ease, opacity 0.16s ease;
+  transition: color 0.18s ease, opacity 0.18s ease;
+  /* v2.4.0：纯 CSS 淡入/淡出（160–200 ms）。只写 from，隐式终止值取元素自身不透明度，
+     于是高亮行从 0 淡入到 1、淡化行（.past/.future）从 0 淡入到 0.4/0.28，
+     配合数据侧留出的句间空档即可形成「上一句淡去、下一句淡入」，渲染层状态机零改动 */
+  animation: lyric-row-fade 0.18s ease-out;
+}
+
+@keyframes lyric-row-fade {
+  from {
+    opacity: 0;
+  }
 }
 
 /* v1.1：行内文本节点，flex 下不参与收缩，保证测量与滚动宽度准确 */

@@ -25,6 +25,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import traceback
 
@@ -39,6 +40,18 @@ VERSION_MIN_SEC_PER_LINE = 1.0
 VERSION_MAX_SEC_PER_LINE = 20.0
 # 轻量指纹只读文件头，零新依赖、不读全文件、不改变用户数据
 FINGERPRINT_HEAD_BYTES = 256 * 1024
+# v2.4.0 L1 本地 .lrc 通道：标签解析与离线留白口径（P0-4 / P0-5）
+LRC_TAG_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
+LOCAL_LRC_GAP_MS = 250
+LOCAL_LRC_MIN_INTERVAL_MS = 700
+LOCAL_LRC_HARD_GAP_MS = 50
+# L1 直接用 .lrc 自带行做 refLines，故对「标签：值」型制作信息行做一次更强的兜底，
+# 只认冒号前的英文角色词（credits 的通用规则对超长英文制作行会放行）
+LRC_CREDIT_LABEL_RE = re.compile(
+    r"^(lyrics?|composed?|composer|published?|mixing|mixed|mastered?|produced?|"
+    r"executive producer|recorded?|recorded at|vocals?|background vocals?|"
+    r"additional vocal\w*|vocal engineer|repertoire\w*|arranged?|written)\b", re.I)
+LRC_CREDIT_SPLIT_RE = re.compile(r"^([^：:]{1,30})[：:]")
 
 
 def emit(payload):
@@ -133,6 +146,15 @@ def timing_checks(entry, data, lines, duration_ms, timings):
         checks["timingCheck"] = "degraded"
         checks["reason"] = "timing-exceeds-duration"
         return False, checks
+    # v2.4.0：相邻句间隙校验（紧贴会让渲染层没有淡出窗口），间隙为负即重叠，直接降级
+    gaps = [int(timings[i]["startMs"]) - int(timings[i - 1]["endMs"]) for i in range(1, len(timings))]
+    if gaps:
+        checks["minGapMs"] = min(gaps)
+        checks["tightBoundaries"] = sum(1 for g in gaps if g <= 0)
+        if min(gaps) < 0:
+            checks["timingCheck"] = "degraded"
+            checks["reason"] = "timing-overlap"
+            return False, checks
     fp = entry.get("audioFingerprint")
     if fp:
         checks["timingFingerprintBound"] = True
@@ -248,6 +270,192 @@ def from_db(db_dir, title, artist, duration_ms, audio_path=""):
     return result
 
 
+def find_local_lrc(audio_path):
+    """在同目录找同名 .lrc（v2.4.0 L1 本地权威通道）。
+
+    先按文件名精确匹配（忽略大小写），再按 NFKC 归一 + 去空白比较
+    （曲库里「知己（国语版）.lrc」对「知己 (国语版).mp3」这种全/半角差异）。
+    """
+    if not audio_path:
+        return ""
+    folder = os.path.dirname(os.path.abspath(audio_path))
+    stem = os.path.splitext(os.path.basename(audio_path))[0]
+    try:
+        names = sorted(os.listdir(folder))
+    except Exception:  # noqa: BLE001
+        return ""
+    exact = [n for n in names if n.lower() == (stem + ".lrc").lower()]
+    if exact:
+        return os.path.join(folder, exact[0])
+    target = credits.norm_text(stem)
+    # 曲库常见命名：音频「歌名-歌手.mp3」配「歌名.lrc」，故除全等外还允许 .lrc 名被音频名包含，
+    # 并列时取最长者（越长越具体），过短的 .lrc 名（1 个字）不参与，避免误配。
+    loose = []
+    for name in names:
+        if not name.lower().endswith(".lrc"):
+            continue
+        lrc_norm = credits.norm_text(os.path.splitext(name)[0])
+        if len(lrc_norm) < 2:
+            continue
+        if lrc_norm == target or lrc_norm in target:
+            loose.append((len(lrc_norm), name))
+    if loose:
+        loose.sort(key=lambda x: (-x[0], x[1]))
+        return os.path.join(folder, loose[0][1])
+    return ""
+
+
+def read_text_any(path):
+    """.lrc 常见 UTF-8(BOM) / GBK 两种编码；先 utf-8-sig，失败再 gbk。"""
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    for encoding in ("utf-8-sig", "gbk"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_lrc_items(text):
+    """解析 LRC 为 [{ms, text}]，按时间稳定排序；无时间标签的行（元数据）自然被跳过。"""
+    items = []
+    for raw in str(text or "").replace("\r\n", "\n").split("\n"):
+        line = raw.lstrip("\ufeff").strip()
+        if not line:
+            continue
+        tags = list(LRC_TAG_RE.finditer(line))
+        if not tags:
+            continue
+        body = LRC_TAG_RE.sub("", line).strip()
+        for match in tags:
+            mm, ss, frac = int(match.group(1)), int(match.group(2)), match.group(3) or "0"
+            items.append({"ms": mm * 60000 + ss * 1000 + int((frac + "000")[:3]), "text": body})
+    items.sort(key=lambda x: x["ms"])
+    return items
+
+
+def is_lrc_credit_label(text):
+    """「Lyrics by：…」「Composed by：…」这类超长英文制作行（credits 通用规则会放行）。"""
+    match = LRC_CREDIT_SPLIT_RE.match(str(text or "").strip())
+    return bool(match and LRC_CREDIT_LABEL_RE.match(match.group(1).strip()))
+
+
+def clean_lrc_items(items, title, artist):
+    """复用 credits 的清洗口径：先整份清洗取保留行，再按顺序回填到带时间标签的条目上。"""
+    texts = [item["text"] for item in items]
+    kept, removed = credits.clean_lines("\n".join(texts), title, artist)
+    kept_norms = [credits.norm_text(x) for x in kept]
+    out = []
+    cursor = 0
+    seen_ms = set()
+    for item in items:
+        if not item["text"]:
+            continue
+        norm = credits.norm_text(item["text"])
+        if cursor < len(kept_norms) and norm == kept_norms[cursor]:
+            cursor += 1
+            if is_lrc_credit_label(kept[cursor - 1]):
+                removed.append({"line": kept[cursor - 1], "reason": "credit-label-en"})
+                continue
+            # 同毫秒多标签（重复行）：只保留第一条，保证 startMs 严格递增
+            if item["ms"] in seen_ms:
+                removed.append({"line": kept[cursor - 1], "reason": "duplicate-timestamp"})
+                continue
+            seen_ms.add(item["ms"])
+            out.append({"ms": item["ms"], "text": kept[cursor - 1]})
+    return out, removed, kept
+
+
+def build_local_timings(items, duration_ms):
+    """L1 时间轴：起点取标签，终点取「下一标签 − 250 ms」（P0-5 的离线留白口径）。
+
+    相邻标签间隔 <700 ms（快歌连句）时改为 50 ms 硬留白，避免出现负时长；
+    末行取 `durationMs − 250`，拿不到时长时给 4 s。
+    """
+    out = []
+    for i, item in enumerate(items):
+        start = int(item["ms"])
+        if i + 1 < len(items):
+            nxt = int(items[i + 1]["ms"])
+            gap = LOCAL_LRC_GAP_MS if (nxt - start) >= LOCAL_LRC_MIN_INTERVAL_MS else LOCAL_LRC_HARD_GAP_MS
+            end = nxt - gap
+        else:
+            end = int(duration_ms - LOCAL_LRC_GAP_MS) if duration_ms else start + 4000
+        if end <= start:
+            end = start + 100
+        if duration_ms and end > duration_ms:
+            end = int(duration_ms)
+        out.append({"startMs": start, "endMs": int(end)})
+    return out
+
+
+def local_lrc_checks(items, timings, duration_ms):
+    """L1 可用性校验：行数、时长覆盖、每秒行数合理性、时间轴单调。"""
+    checks = {"indexFound": False, "dbMatched": False, "lrcFound": True,
+              "lineCount": len(timings), "lrcTags": len(items),
+              "localGapMs": LOCAL_LRC_GAP_MS}
+    if len(timings) < 3 or not credits.is_usable_lines([x["text"] for x in items]):
+        checks["reason"] = "lrc-too-few-lines"
+        return False, checks
+    last_start = timings[-1]["startMs"]
+    if duration_ms:
+        checks["durationDeltaRatio"] = round(abs(duration_ms - last_start) / float(duration_ms), 4)
+        checks["secondsPerLine"] = round(duration_ms / 1000.0 / len(timings), 2)
+        if last_start > duration_ms + 2000 or last_start < duration_ms * 0.5:
+            checks["reason"] = "lrc-duration-mismatch"
+            return False, checks
+        if checks["secondsPerLine"] < VERSION_MIN_SEC_PER_LINE or checks["secondsPerLine"] > VERSION_MAX_SEC_PER_LINE:
+            checks["reason"] = "lrc-line-count-implausible"
+            return False, checks
+    if any(timings[i]["startMs"] <= timings[i - 1]["startMs"] for i in range(1, len(timings))):
+        checks["reason"] = "lrc-not-monotonic"
+        return False, checks
+    gaps = [timings[i]["startMs"] - timings[i - 1]["endMs"] for i in range(1, len(timings))]
+    checks["minGapMs"] = min(gaps) if gaps else None
+    checks["tightBoundaries"] = sum(1 for g in gaps if g <= 0)
+    return True, checks
+
+
+def from_local_lrc(audio_path, title, artist, duration_ms):
+    """v2.4.0 L1：曲库同名 .lrc 的本地权威通道（文本 + 时间轴，离线，不访问网络）。
+
+    命中并校验通过即直接产出 refLines + timings；未命中 / 校验不通过返回 None
+    （或 {'rejected': True, ...} 供 main 记录降级原因），由调用方继续走三源兜底。
+    """
+    path = find_local_lrc(audio_path)
+    if not path:
+        return None
+    try:
+        items, removed, _ = clean_lrc_items(parse_lrc_items(read_text_any(path)), title, artist)
+    except Exception:  # noqa: BLE001
+        return {"rejected": True, "checks": {"lrcFound": True, "reason": "lrc-parse-error"},
+                "dbFile": "", "lrcFile": os.path.basename(path)}
+    if not items:
+        return {"rejected": True, "checks": {"lrcFound": True, "reason": "lrc-empty"},
+                "dbFile": "", "lrcFile": os.path.basename(path)}
+    timings = build_local_timings(items, duration_ms)
+    ok, checks = local_lrc_checks(items, timings, duration_ms)
+    if not ok:
+        return {"rejected": True, "checks": checks, "dbFile": "",
+                "lrcFile": os.path.basename(path), "reason": checks.get("reason")}
+    checks["timelineSource"] = "local-lrc"
+    return {
+        "refLines": [x["text"] for x in items],
+        "source": "local-lrc",
+        "dbFile": "",
+        "lrcFile": os.path.basename(path),
+        "songTitle": title,
+        "songArtist": artist,
+        "removedLines": removed,
+        "checks": checks,
+        "attempts": [{"source": "local-lrc", "file": os.path.basename(path), "accepted": True}],
+        "timings": timings,
+        "timingChecks": {"timingCheck": "checked", "timingCount": len(timings),
+                         "localGapMs": LOCAL_LRC_GAP_MS},
+    }
+
+
 def from_fallback(title, artist, duration_ms):
     """客户端兜底三源：保留原有歌名/歌手/时长校验，不做 ASR 文本相似度准入。"""
     result = lyrics.search_all(title, artist, duration_ms)
@@ -303,8 +511,22 @@ def main():
             emit({"type": "log", "level": "info",
                   "message": "命中随包歌词库 %s（%d 行）" % (picked["dbFile"], len(picked["refLines"]))})
         else:
-            emit({"type": "log", "level": "info", "message": "歌词库未命中或被拒绝，走客户端兜底三源"})
-            picked = from_fallback(title, artist, args.duration_ms)
+            # v2.4.0 L1：先试曲库同名 .lrc（本地权威通道，离线），再退客户端三源
+            emit({"type": "log", "level": "info",
+                  "message": "歌词库未命中或被拒绝，尝试本地同名 .lrc"})
+            picked = from_local_lrc(args.audio_path, title, artist, args.duration_ms)
+            if picked and picked.get("rejected"):
+                emit({"type": "log", "level": "warn",
+                      "message": "本地 .lrc 不可用（%s），降级三源：%s"
+                                 % (picked.get("reason"), json.dumps(picked.get("checks"), ensure_ascii=False))})
+                picked = None
+            if picked:
+                emit({"type": "log", "level": "info",
+                      "message": "命中本地 lrc %s（%d 行，时间轴 local-lrc）"
+                                 % (picked.get("lrcFile"), len(picked["refLines"]))})
+            else:
+                emit({"type": "log", "level": "info", "message": "本地 .lrc 未命中，走客户端兜底三源"})
+                picked = from_fallback(title, artist, args.duration_ms)
 
         if not picked:
             emit({"type": "result", "ok": False,

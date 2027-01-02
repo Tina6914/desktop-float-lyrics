@@ -13,6 +13,14 @@ v2.2.0 T2.5：段内需分出多行时，不再只用字符数比例，而是在
 零新依赖、ASR 仍 off、5 分钟上限不变；cuts 契约与两条退化路径原样保留，
 align 增加可选细分标识（refine / refinedBoundaries）。
 
+v2.4.0：VAD 兜底硬化（无随包库曲目对齐差、出现 1 秒句）——
+  ① 短于最小句时长的 VAD 碎段先并入最近的邻段（咳嗽/鼓点不再独占一句）；
+  ② 行数分配由「只看段时长」改为双因素（段时长 × 已分配行字数权重）；
+  ③ 段内细分后强制最小句时长 1.2 s，不足则向同段余量最大的邻句重分配，
+     仍偏短的句子占用紧随的静音（绝不与下一句重叠）；
+  ④ 能量细分窗口由 ±0.8 s 放宽到 ±35% 段长。
+  `--timings`（db-timing）与 `no-vad-fallback` 两段比例退化路径原样保留。
+
 result 事件：{type:'result', ok, cuts, vadSegments, align, elapsed}
 """
 
@@ -25,6 +33,10 @@ import traceback
 import wave
 
 import numpy as np
+
+# v2.4.0（R2 兜底硬化）：段内细分窗口占比、最小句时长
+REFINE_WINDOW_RATIO = 0.35
+MIN_LINE_SEC = 1.2
 
 
 def emit(payload):
@@ -136,8 +148,9 @@ def refine_boundaries(seg, weights, rms, frame_sec):
         return base, 0
     smooth = np.convolve(rms[start_f:end_f], np.ones(5) / 5.0, mode="same")
     span = seg[1] - seg[0]
-    # 校正窗口：最多 ±0.8s，且不超过段时长的 1/4
-    win = max(3, int(min(0.8, span / 4.0) / frame_sec))
+    # v2.4.0：校正窗口由「最多 ±0.8s」放宽到 ±35% 段长（R2 兜底硬化 ③），
+    # 两句连唱、段过短时原窗口够不到真实边界；仍只采纳显著低谷，且清洗时强制单调。
+    win = max(3, int(span * REFINE_WINDOW_RATIO / frame_sec))
     bounds = []
     refined = 0
     for pair in base[:-1]:
@@ -173,37 +186,146 @@ def refine_boundaries(seg, weights, rms, frame_sec):
     return out, refined
 
 
+def enforce_min_duration(pairs, min_sec=MIN_LINE_SEC, max_iter=20):
+    """v2.4.0：把 <最小句时长 的短句向同段内余量最大的邻句借时间。
+
+    只在同一 VAD 段内借（段间是静音，跨段借会把句子拖进静音里）；
+    借出方的余量（时长 − min_sec）不足时不借，宁可留短句也不破坏真实边界。
+    返回 (切分对, 被调整的短句数)。
+    """
+    n = len(pairs)
+    if n < 2:
+        return pairs, 0
+    fixed = 0
+    for _ in range(max_iter):
+        changed = False
+        for i in range(n):
+            dur = pairs[i][1] - pairs[i][0]
+            if dur >= min_sec - 1e-9:
+                continue
+            need = min_sec - dur
+            best, best_surplus = -1, 0.0
+            for j in (i - 1, i + 1):
+                if 0 <= j < n:
+                    surplus = (pairs[j][1] - pairs[j][0]) - min_sec
+                    if surplus > best_surplus:
+                        best, best_surplus = j, surplus
+            if best < 0:
+                continue
+            take = min(need, best_surplus)
+            if take <= 0:
+                continue
+            if best < i:
+                pairs[i][0] -= take
+                pairs[i - 1][1] -= take
+            else:
+                pairs[i][1] += take
+                pairs[i + 1][0] += take
+            fixed += 1
+            changed = True
+        if not changed:
+            break
+    return pairs, fixed
+
+
+def merge_short_segments(segs, min_sec=MIN_LINE_SEC):
+    """v2.4.0：把短于最小句时长的 VAD 碎段并入最近的邻段。
+
+    咳嗽 / 鼓点 / 门限抖动会切出 0.1–0.6 s 的碎段；段数与行数相当时这类碎段会
+    独占一行，`enforce_min_duration` 在「单句段」里无邻句可借，于是出现 1 秒句。
+    这里先按「与相邻段间隙更小者」合并，合并后的段再参与行数分配。
+    """
+    n = len(segs)
+    i = 0
+    while i < len(segs) and len(segs) > 1:
+        if segs[i][1] - segs[i][0] >= min_sec:
+            i += 1
+            continue
+        left_gap = segs[i][0] - segs[i - 1][1] if i > 0 else None
+        right_gap = segs[i + 1][0] - segs[i][1] if i + 1 < len(segs) else None
+        if left_gap is None:
+            segs[i] = [segs[i][0], segs[i + 1][1]]
+            del segs[i + 1]
+        elif right_gap is None:
+            segs[i - 1] = [segs[i - 1][0], segs[i][1]]
+            del segs[i]
+            i = max(0, i - 1)
+        elif left_gap <= right_gap:
+            segs[i - 1] = [segs[i - 1][0], segs[i][1]]
+            del segs[i]
+            i = max(0, i - 1)
+        else:
+            segs[i] = [segs[i][0], segs[i + 1][1]]
+            del segs[i + 1]
+    return segs, n - len(segs)
+
+
+def stretch_short_cuts(cuts, duration, min_sec=MIN_LINE_SEC):
+    """v2.4.0：兜底保证单句不短于 min_sec——不够就占用紧随其后的静音，绝不与下一句重叠。"""
+    fixed = 0
+    for i, cut in enumerate(cuts):
+        dur = cut["end"] - cut["start"]
+        if dur >= min_sec - 1e-9:
+            continue
+        limit = cuts[i + 1]["start"] if i + 1 < len(cuts) else (duration or cut["start"] + min_sec)
+        if duration:
+            limit = min(limit, duration)
+        target = round(min(limit, cut["start"] + min_sec), 2)
+        if target > cut["end"]:
+            cut["end"] = target
+            fixed += 1
+    return cuts, fixed
+
+
 def align_to_lines(segments, lines, duration, rms=None, frame_sec=0.02):
     """N 段 ↔ N 行：段多则合并间隔最小相邻段；段少则在段内按权重补全。
 
     v2.2.0：段内多行时优先用 T2.5 能量低谷细分，退化时仍用字符数比例。
+    v2.4.0：碎段先并入邻段；分配改为双因素（段时长 × 已分配行字数权重）；
+            段内细分后再做最小句时长（1.2 s）重分配，并对仍偏短的句子做静音占用兜底。
     """
     n = len(lines)
     if not segments:
         cuts = proportional(lines, 0.0, duration or n * 4.0)
         return cuts, {"mode": "no-vad-fallback", "vadSegments": 0, "lines": n,
-                      "refine": "none", "refinedBoundaries": 0}
+                      "refine": "none", "refinedBoundaries": 0,
+                      "allocationMode": "none", "minLineFixed": 0}
 
-    segs = [list(s) for s in segments]
+    segs, merged_short = merge_short_segments([list(s) for s in segments])
     while len(segs) > n:
         gaps = [segs[k + 1][0] - segs[k][1] for k in range(len(segs) - 1)]
         k = int(np.argmin(gaps))
         segs[k] = [segs[k][0], segs[k + 1][1]]
         del segs[k + 1]
 
-    # 每段至少分配 1 行；把剩余行按「段时长 / 已分配行数」最大者逐个补进去
+    # 每段至少分配 1 行；v2.4.0 双因素：贪心给「每字可分到的时长」最大的段补行，
+    # 即 (段时长 / 该段已分配行的字数权重和)，短段不会再被塞满短句。
+    weights = [char_weights(x) for x in lines]
     allocation = [1] * len(segs)
     while sum(allocation) < n:
-        k = int(np.argmax([(segs[i][1] - segs[i][0]) / allocation[i] for i in range(len(segs))]))
+        cursor = 0
+        cursors = []
+        for count in allocation:
+            cursors.append(cursor)
+            cursor += count
+        scores = []
+        for k, seg in enumerate(segs):
+            used = sum(weights[cursors[k]: cursors[k] + allocation[k]]) or 1
+            span = seg[1] - seg[0]
+            scores.append(span / used if cursors[k] + allocation[k] <= n else 0.0)
+        k = int(np.argmax(scores))
         allocation[k] += 1
-    weights = [char_weights(x) for x in lines]
+
     expanded = []
     refined_total = 0
+    min_fixed = 0
     cursor = 0
     for seg, count in zip(segs, allocation):
         pairs, refined = refine_boundaries(seg, weights[cursor : cursor + count], rms, frame_sec)
+        pairs, fixed = enforce_min_duration(pairs)
         expanded.extend(pairs)
         refined_total += refined
+        min_fixed += fixed
         cursor += count
 
     cuts = []
@@ -212,9 +334,12 @@ def align_to_lines(segments, lines, duration, rms=None, frame_sec=0.02):
         if end <= start:
             end = start + 0.1
         cuts.append({"i": i, "start": round(start, 2), "end": round(end, 2), "ref": line})
+    cuts, stretched = stretch_short_cuts(cuts, duration)
     return cuts, {"mode": "vad-align", "vadSegments": len(segments), "lines": n,
-                  "allocation": allocation, "refine": "energy-peak" if refined_total else "proportional",
-                  "refinedBoundaries": refined_total}
+                  "allocation": allocation, "allocationMode": "two-factor",
+                  "refine": "energy-peak" if refined_total else "proportional",
+                  "refinedBoundaries": refined_total, "minLineFixed": min_fixed,
+                  "mergedShortSegments": merged_short, "stretchedShortCuts": stretched}
 
 
 def proportional(lines, start, end):

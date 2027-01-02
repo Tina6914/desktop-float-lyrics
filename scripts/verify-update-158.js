@@ -635,10 +635,13 @@ function leftovers(dir) {
     'renderer/prompt.css', 'renderer/prompt.html', 'renderer/prompt.js',
     'renderer/cache-edit.css', 'renderer/cache-edit.js',
   ];
+  // v2.4.0（P0-3 已批「纯 CSS 淡入淡出 160–200 ms」）：本版渲染层**只**允许 style.css 的
+  // 透明度动画，renderer.js 状态机 / DOM / 滚动逻辑仍零改动（由下方专项断言与 verify-240.js 兜底）。
+  const V24_ALLOWED = ['renderer/style.css'];
   const business = ['renderer/renderer.js', 'renderer/style.css', 'renderer/cache-edit.js', 'renderer/cache-edit.html', 'js/lyrics-cache.js', 'js/importer.js', 'js/aligner.js', 'scripts/smtc-bridge.ps1'];
   t('V10 歌词 / 缓存 / 曲库 / 识别相关文件零改动（v1.9.9 r9 受控清单除外）',
-    business.every((f) => R9_ALLOWED.indexOf(f) >= 0 || touched.indexOf(f) < 0),
-    touched.filter((f) => business.indexOf(f) >= 0 && R9_ALLOWED.indexOf(f) < 0).join(','));
+    business.every((f) => R9_ALLOWED.indexOf(f) >= 0 || V24_ALLOWED.indexOf(f) >= 0 || touched.indexOf(f) < 0),
+    touched.filter((f) => business.indexOf(f) >= 0 && R9_ALLOWED.indexOf(f) < 0 && V24_ALLOWED.indexOf(f) < 0).join(','));
   t('V10 v1.9.9 r9 受控清单恰为 7 个业务文件（防白名单顺手扩张）',
     R9_ALLOWED.length === 7 && new Set(R9_ALLOWED).size === 7 && R9_ALLOWED.indexOf('renderer/cache-edit.js') >= 0);
   // v1.8.8（N8，已批）：`js/pipeline.js` 仅允许日志轮转这一处卫生改动（LOG_MAX_BYTES + .1 备份），
@@ -676,6 +679,7 @@ function leftovers(dir) {
   const inScope = (f) =>
     ALLOW_PREFIX.some((p) => f.indexOf(p) === 0) ||
     R9_ALLOWED.indexOf(f) >= 0 ||
+    V24_ALLOWED.indexOf(f) >= 0 ||
     /-工作文档\.md$/.test(f) ||
     /-改动清单与测试计划\.md$/.test(f) ||
     /-诊断与修复方案\.md$/.test(f) ||
@@ -692,10 +696,10 @@ function leftovers(dir) {
     touched.filter((f) => f.indexOf('scripts/pipeline/') === 0).every((f) => /\.(py|json)$/.test(f))
     && touched.some((f) => f.indexOf('scripts/pipeline/lyrics-db/') === 0),
     touched.filter((f) => f.indexOf('scripts/pipeline/') === 0 && !/\.(py|json)$/.test(f)).join(','));
-  t('V10 v2.2.0 渲染层与 js/ 业务模块零改动（裁定 ⑤ 契约不变）',
+  t('V10 v2.2.0 渲染层与 js/ 业务模块零改动（裁定 ⑤ 契约不变；v2.4.0 仅放行 style.css）',
     ['main.js', 'preload.js'].every((f) => touched.indexOf(f) < 0)
-    && touched.every((f) => !/^(renderer\/|js\/)/.test(f)),
-    touched.filter((f) => /^(renderer\/|js\/)/.test(f)).join(','));
+    && touched.every((f) => !/^(renderer\/|js\/)/.test(f) || V24_ALLOWED.indexOf(f) >= 0),
+    touched.filter((f) => /^(renderer\/|js\/)/.test(f) && V24_ALLOWED.indexOf(f) < 0).join(','));
   // v2.3.0（P0-7 已批「新增 verify-230* 定向护栏并维护 V10 白名单」）：本版权威时间轴改动全部落在
   // scripts/pipeline/ 下（lyrics-db/*.json 与 lyrics-source.py / segment.py / worker.py），
   // 同样已被 'scripts/' 前缀放行，因此白名单本身无需扩张；补一条专项断言锁住「下游零改动」——
@@ -705,10 +709,10 @@ function leftovers(dir) {
     && touched.some((f) => f.indexOf('scripts/pipeline/lyrics-db/') === 0)
     && touched.some((f) => f === 'scripts/pipeline/lyrics-source.py' || f === 'scripts/pipeline/segment.py' || f === 'scripts/pipeline/worker.py'),
     touched.filter((f) => f.indexOf('scripts/pipeline/') === 0 && !/\.(py|json)$/.test(f)).join(','));
-  t('V10 v2.3.0 下游零改动（js/、renderer/、main.js、preload.js、compare.py、credits.py）',
+  t('V10 v2.3.0 下游零改动（js/、renderer/、main.js、preload.js、compare.py、credits.py；v2.4.0 仅放行 style.css）',
     ['main.js', 'preload.js', 'scripts/pipeline/compare.py', 'scripts/pipeline/credits.py', 'js/pipeline.js'].every((f) => touched.indexOf(f) < 0)
-    && touched.every((f) => !/^(renderer\/|js\/)/.test(f)),
-    touched.filter((f) => /^(renderer\/|js\/)/.test(f) || ['scripts/pipeline/compare.py', 'scripts/pipeline/credits.py'].includes(f)).join(','));
+    && touched.every((f) => !/^(renderer\/|js\/)/.test(f) || V24_ALLOWED.indexOf(f) >= 0),
+    touched.filter((f) => /^(renderer\/|js\/)/.test(f) && V24_ALLOWED.indexOf(f) < 0 || ['scripts/pipeline/compare.py', 'scripts/pipeline/credits.py'].includes(f)).join(','));
 
   /* ===== V14 v1.6.0 升级失败可感知（助手启动回执 / 安装结果闭环 / 手动兜底） ===== */
   lines.push('--- V14 升级失败可感知（v1.6.0） ---');

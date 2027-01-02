@@ -56,171 +56,171 @@
   "timings": [
     {
       "startMs": 3200,
-      "endMs": 36141
+      "endMs": 35941
     },
     {
       "startMs": 36141,
-      "endMs": 42709
+      "endMs": 39660
     },
     {
       "startMs": 42709,
-      "endMs": 46880
+      "endMs": 46680
     },
     {
       "startMs": 46880,
-      "endMs": 49570
+      "endMs": 49370
     },
     {
       "startMs": 49570,
-      "endMs": 53688
+      "endMs": 53488
     },
     {
       "startMs": 53688,
-      "endMs": 60303
+      "endMs": 60103
     },
     {
       "startMs": 60303,
-      "endMs": 63563
+      "endMs": 63363
     },
     {
       "startMs": 63563,
-      "endMs": 67496
+      "endMs": 67296
     },
     {
       "startMs": 67496,
-      "endMs": 71979
+      "endMs": 71779
     },
     {
       "startMs": 71979,
-      "endMs": 79133
+      "endMs": 78933
     },
     {
       "startMs": 79133,
-      "endMs": 84765
+      "endMs": 84565
     },
     {
       "startMs": 84765,
-      "endMs": 89851
+      "endMs": 89651
     },
     {
       "startMs": 89851,
-      "endMs": 93425
+      "endMs": 93225
     },
     {
       "startMs": 93425,
-      "endMs": 99731
+      "endMs": 99531
     },
     {
       "startMs": 99731,
-      "endMs": 111447
+      "endMs": 111247
     },
     {
       "startMs": 111447,
-      "endMs": 118572
+      "endMs": 116820
     },
     {
       "startMs": 118572,
-      "endMs": 125050
+      "endMs": 123900
     },
     {
       "startMs": 125050,
-      "endMs": 129261
+      "endMs": 129061
     },
     {
       "startMs": 129261,
-      "endMs": 131978
+      "endMs": 131778
     },
     {
       "startMs": 131978,
-      "endMs": 136116
+      "endMs": 135916
     },
     {
       "startMs": 136116,
-      "endMs": 142716
+      "endMs": 142516
     },
     {
       "startMs": 142716,
-      "endMs": 145959
+      "endMs": 145759
     },
     {
       "startMs": 145959,
-      "endMs": 149866
+      "endMs": 149666
     },
     {
       "startMs": 149866,
-      "endMs": 154335
+      "endMs": 154135
     },
     {
       "startMs": 154335,
-      "endMs": 161511
+      "endMs": 161311
     },
     {
       "startMs": 161511,
-      "endMs": 167168
+      "endMs": 166968
     },
     {
       "startMs": 167168,
-      "endMs": 172543
+      "endMs": 172343
     },
     {
       "startMs": 172543,
-      "endMs": 175784
+      "endMs": 175584
     },
     {
       "startMs": 175784,
-      "endMs": 182164
+      "endMs": 181964
     },
     {
       "startMs": 182164,
-      "endMs": 199665
+      "endMs": 193800
     },
     {
       "startMs": 199665,
-      "endMs": 206847
+      "endMs": 206647
     },
     {
       "startMs": 206847,
-      "endMs": 210776
+      "endMs": 210576
     },
     {
       "startMs": 210776,
-      "endMs": 215207
+      "endMs": 214460
     },
     {
       "startMs": 215207,
-      "endMs": 222386
+      "endMs": 222186
     },
     {
       "startMs": 222386,
-      "endMs": 225651
+      "endMs": 225451
     },
     {
       "startMs": 225651,
-      "endMs": 230102
+      "endMs": 229902
     },
     {
       "startMs": 230102,
-      "endMs": 236674
+      "endMs": 236474
     },
     {
       "startMs": 236674,
-      "endMs": 242904
+      "endMs": 242704
     },
     {
       "startMs": 242904,
-      "endMs": 250417
+      "endMs": 250217
     },
     {
       "startMs": 250417,
-      "endMs": 258481
+      "endMs": 258281
     },
     {
       "startMs": 258481,
-      "endMs": 264446
+      "endMs": 263480
     },
     {
       "startMs": 264446,
-      "endMs": 283520
+      "endMs": 276700
     }
   ]
 }
