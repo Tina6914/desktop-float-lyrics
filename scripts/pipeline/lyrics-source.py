@@ -52,6 +52,20 @@ LRC_CREDIT_LABEL_RE = re.compile(
     r"executive producer|recorded?|recorded at|vocals?|background vocals?|"
     r"additional vocal\w*|vocal engineer|repertoire\w*|arranged?|written)\b", re.I)
 LRC_CREDIT_SPLIT_RE = re.compile(r"^([^：:]{1,30})[：:]")
+# v2.4.1：L1 实测（曲库 91 首）暴露的两类残留，credits 的「标签 ≤12 字 + 词表」口径拦不住：
+#   1) 超长制作标签（作词 : 一长串英文作者 / 人声编辑 Vocal Editor：… / 营销 : 索尼音乐…）；
+#   2) 只唱一两句的嘉宾行（"李晨：" "郑恺：" "AB+郑恺："）——credits 的 ROLE_PREFIX_RE 只认
+#      女/男/合/童/齐/和声/合唱，真人名会原样变成 0.5 s 的闪句。
+LRC_CREDIT_ZH_WORDS = (
+    "词", "曲", "编曲", "改编", "制作", "监制", "出品", "混音", "母带", "录音", "人声",
+    "配唱", "和声", "合声", "营销", "发行", "统筹", "企划", "文案", "设计", "封面", "导演",
+    "版权", "乐团", "乐队", "吉他", "贝斯", "鼓", "打击乐", "弦乐", "钢琴", "键盘", "管乐",
+    "MV", "OP", "SP", "ISRC",
+)
+# 冒号后必须有内容（纯「角色/人名：」由下面的 SPEAKER 规则单独处理）
+LRC_CREDIT_ZH_RE = re.compile(r"^\s*([^：:]{1,30})[：:]\s*\S")
+# 「人名：」独立成行（冒号后为空、前缀无空格）：演唱者标记，不是歌词
+LRC_SPEAKER_ONLY_RE = re.compile(r"^[^\s：:]{1,20}\s*[：:]$")
 
 
 def emit(payload):
@@ -335,10 +349,29 @@ def parse_lrc_items(text):
     return items
 
 
-def is_lrc_credit_label(text):
-    """「Lyrics by：…」「Composed by：…」这类超长英文制作行（credits 通用规则会放行）。"""
-    match = LRC_CREDIT_SPLIT_RE.match(str(text or "").strip())
-    return bool(match and LRC_CREDIT_LABEL_RE.match(match.group(1).strip()))
+def lrc_extra_removal_reason(text):
+    """L1 专用二次清洗：返回剔除原因串（'' 表示保留）。
+
+    只作用于 L1（.lrc 自带行直接当 refLines），不动 credits.clean_lines 的通用口径，
+    避免影响随包歌词库（库文本 + timings 成对，误删一行会让时间轴整条降级）。
+    """
+    stripped = str(text or "").strip()
+    if not stripped:
+        return "empty"
+    # 「李晨：」「AB+郑恺：」这类演唱者标记行（冒号后为空）
+    if LRC_SPEAKER_ONLY_RE.match(stripped) and len(stripped) <= 22:
+        return "speaker-label"
+    match = LRC_CREDIT_ZH_RE.match(stripped)
+    # 长作者列表行（"作曲 : A/B/C/…"）可达 200+ 字符，故总长上限放到 400；
+    # 真正的判据是「冒号前 ≤30 字的标签命中制作词表」。
+    if match and len(stripped) < 400:
+        label = match.group(1).strip()
+        if any(word in label for word in LRC_CREDIT_ZH_WORDS):
+            return "credit-label-zh"
+        # 「Lyrics by：…」「Composed by：…」这类超长英文制作行（credits 通用规则会放行）
+        if LRC_CREDIT_LABEL_RE.match(label):
+            return "credit-label-en"
+    return ""
 
 
 def clean_lrc_items(items, title, artist):
@@ -355,8 +388,9 @@ def clean_lrc_items(items, title, artist):
         norm = credits.norm_text(item["text"])
         if cursor < len(kept_norms) and norm == kept_norms[cursor]:
             cursor += 1
-            if is_lrc_credit_label(kept[cursor - 1]):
-                removed.append({"line": kept[cursor - 1], "reason": "credit-label-en"})
+            reason = lrc_extra_removal_reason(kept[cursor - 1])
+            if reason:
+                removed.append({"line": kept[cursor - 1], "reason": reason})
                 continue
             # 同毫秒多标签（重复行）：只保留第一条，保证 startMs 严格递增
             if item["ms"] in seen_ms:
