@@ -1,3 +1,13 @@
+## v2.3.0 时间轴对齐修复（权威时间轴歌词库）
+
+- **权威时间轴落库**：随包歌词库为 6 首（平凡之路 / 星辰大海 / 知己 (国语版) / 浮夸 / 吻别 / 倒数）追加可选 `timings`（与 `lines` 等长、毫秒整数的 `{startMs,endMs}`）、`timingSource`、`timingAnchor`，`index.json` 对应条目追加 `hasTimings` / `timingSource`；`lines` 逐字不变，其余 14 首保持 VAD 兜底。时间轴由发布侧多源 LRC 交叉核对（逐行归一聚合 + 独立副源 中位 ≤600ms / p90 ≤1500ms / 覆盖率 ≥90% + 00:41 锚点窗口）生成，校验不过不出 timings。
+- **案例修复**：《平凡之路》00:41「你要去哪 via via」不再提前结束、「谜一样的 沉默着的」不再提前开始——i=5 结束与 i=6 起点从 2.2.0 T2.5 的 43.94s 修正为权威 **46.22s**（i=5 [40.50,46.22]、i=6 [46.22,51.93]、i=7 起点 51.93s），相对权威标签误差 0ms、相对独立副源中位 90ms（阈值 ≤0.6s）。
+- **lyrics-source.py**：命中歌词库并通过版本一致性校验后回带可选 `timings` 与 `timingChecks`；新增 `timing_checks`（行数等长 / 起点严格递增 / end>start / 末句不越界 / 锚点一致）。**时间轴不通过只清 timings 降级 VAD，绝不拒绝歌词库文本**；旧条目无 timings 仍 VAD 兜底。
+- **segment.py**：新增 `--timings` 直接产出 `cuts`（`{i,start,end,ref}` 契约不变、单调、不越界，`align.mode='db-timing'`）；无 timings、长度不符或校验不过时自动降级 T2.5 VAD，VAD 路径与 2.2.0 逐值一致。
+- **worker.py**：source 回带 timings 时落盘 `timings.json` 并透传 `--timings`；payload 新增 `timelineSource`（db-timing / vad-align）与 `timingChecks`；ASR 默认 off、5 分钟上限、五阶段 NDJSON 协议不变。
+- **下游零改动**：`compare.py`、`credits.py`、`js/pipeline.js`、renderer、缓存编辑、更新链路无改动；`finalUnits` 契约不变；`extraResources` 与增量链路无需改动（timings 随歌词库 json 分发）。
+- **局限**：只有能取得可靠 LRC 的入库曲目才有权威时间轴（本版 6/20 首），其余及运行时三源兜底仍走 VAD 对齐；版本不一致时仍拒绝固化歌词库文本并给出明确提示。
+
 ## v2.2.0
 
 ### ✨ 歌词库覆盖、版本一致性与时间轴量化（承接 v2.1.0 后续提升表现）

@@ -245,6 +245,8 @@ def main():
     parser.add_argument("--lines", required=True)
     parser.add_argument("--out", default="")
     parser.add_argument("--duration-ms", type=int, default=0)
+    # v2.3.0：可选权威时间轴（发布侧预生成），有则直接产出 cuts，无则沿用 T2.5 VAD
+    parser.add_argument("--timings", default="")
     args = parser.parse_args()
 
     started = time.time()
@@ -252,6 +254,39 @@ def main():
         lines = load_lines(args.lines)
         if not lines:
             raise RuntimeError("refLines 为空，无法切分短句")
+        duration = args.duration_ms / 1000.0 if args.duration_ms else 0.0
+        db_timings = []
+        if args.timings and os.path.isfile(args.timings):
+            with open(args.timings, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            db_timings = payload.get("timings") if isinstance(payload, dict) else payload
+            db_timings = db_timings or []
+        if db_timings and len(db_timings) == len(lines):
+            emit({"type": "stage", "stage": "segment", "message": "权威时间轴查表（db-timing）", "percent": 0.05})
+            cuts = []
+            ok = True
+            prev = -1.0
+            for i, (line, t) in enumerate(zip(lines, db_timings)):
+                start = round(float(t["startMs"]) / 1000.0, 2)
+                end = round(float(t["endMs"]) / 1000.0, 2)
+                if start <= prev or end <= start or (duration and end > duration + 0.01):
+                    ok = False
+                    break
+                prev = start
+                cuts.append({"i": i, "start": start, "end": end, "ref": line})
+            if ok and len(cuts) == len(lines):
+                align = {"mode": "db-timing", "vadSegments": 0, "lines": len(lines),
+                         "refine": "none", "refinedBoundaries": 0}
+                segments, vad_info = [], {}
+                emit({"type": "log", "level": "info",
+                      "message": "权威时间轴直接产出 %d 个短句（db-timing）" % len(cuts)})
+                if args.out:
+                    with open(args.out, "w", encoding="utf-8", newline="\n") as handle:
+                        json.dump({"cuts": cuts, "vadSegments": segments, "align": align}, handle, ensure_ascii=False, indent=2)
+                emit({"type": "result", "ok": True, "cuts": cuts, "vadSegments": segments,
+                      "align": align, "vad": {}, "elapsed": round(time.time() - started, 1)})
+                return
+            emit({"type": "log", "level": "warn", "message": "时间轴校验不通过，降级 T2.5 VAD 兜底"})
         emit({"type": "stage", "stage": "segment", "message": "检测人声活跃段（T2.5 VAD 对齐 + 句内能量峰细分）", "percent": 0.05})
         data, rate = read_wav_mono(args.audio)
         duration = args.duration_ms / 1000.0 if args.duration_ms else len(data) / rate

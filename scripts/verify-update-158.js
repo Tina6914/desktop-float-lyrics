@@ -696,6 +696,19 @@ function leftovers(dir) {
     ['main.js', 'preload.js'].every((f) => touched.indexOf(f) < 0)
     && touched.every((f) => !/^(renderer\/|js\/)/.test(f)),
     touched.filter((f) => /^(renderer\/|js\/)/.test(f)).join(','));
+  // v2.3.0（P0-7 已批「新增 verify-230* 定向护栏并维护 V10 白名单」）：本版权威时间轴改动全部落在
+  // scripts/pipeline/ 下（lyrics-db/*.json 与 lyrics-source.py / segment.py / worker.py），
+  // 同样已被 'scripts/' 前缀放行，因此白名单本身无需扩张；补一条专项断言锁住「下游零改动」——
+  // js/、renderer/、main.js / preload.js、compare.py、credits.py 不得出现在本版改动集，防串改内核不变。
+  t('V10 v2.3.0 业务改动只在 scripts/pipeline/（lyrics-db json 与 py）',
+    touched.filter((f) => f.indexOf('scripts/pipeline/') === 0).every((f) => /\.(py|json)$/.test(f))
+    && touched.some((f) => f.indexOf('scripts/pipeline/lyrics-db/') === 0)
+    && touched.some((f) => f === 'scripts/pipeline/lyrics-source.py' || f === 'scripts/pipeline/segment.py' || f === 'scripts/pipeline/worker.py'),
+    touched.filter((f) => f.indexOf('scripts/pipeline/') === 0 && !/\.(py|json)$/.test(f)).join(','));
+  t('V10 v2.3.0 下游零改动（js/、renderer/、main.js、preload.js、compare.py、credits.py）',
+    ['main.js', 'preload.js', 'scripts/pipeline/compare.py', 'scripts/pipeline/credits.py', 'js/pipeline.js'].every((f) => touched.indexOf(f) < 0)
+    && touched.every((f) => !/^(renderer\/|js\/)/.test(f)),
+    touched.filter((f) => /^(renderer\/|js\/)/.test(f) || ['scripts/pipeline/compare.py', 'scripts/pipeline/credits.py'].includes(f)).join(','));
 
   /* ===== V14 v1.6.0 升级失败可感知（助手启动回执 / 安装结果闭环 / 手动兜底） ===== */
   lines.push('--- V14 升级失败可感知（v1.6.0） ---');

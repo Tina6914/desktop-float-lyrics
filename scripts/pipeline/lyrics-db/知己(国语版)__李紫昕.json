@@ -33,5 +33,124 @@
     "牵手勇敢前往",
     "一起的泪光一起笑容展",
     "知己像阳光"
+  ],
+  "timingSource": "library-lrc-crosscheck",
+  "timingAnchor": {
+    "i": 5,
+    "ms": 30711
+  },
+  "timings": [
+    {
+      "startMs": 622,
+      "endMs": 14763
+    },
+    {
+      "startMs": 14763,
+      "endMs": 18651
+    },
+    {
+      "startMs": 18651,
+      "endMs": 22755
+    },
+    {
+      "startMs": 22755,
+      "endMs": 26815
+    },
+    {
+      "startMs": 26815,
+      "endMs": 30711
+    },
+    {
+      "startMs": 30711,
+      "endMs": 34707
+    },
+    {
+      "startMs": 34707,
+      "endMs": 38601
+    },
+    {
+      "startMs": 38601,
+      "endMs": 42261
+    },
+    {
+      "startMs": 42261,
+      "endMs": 46737
+    },
+    {
+      "startMs": 46737,
+      "endMs": 50161
+    },
+    {
+      "startMs": 50161,
+      "endMs": 54768
+    },
+    {
+      "startMs": 54768,
+      "endMs": 71160
+    },
+    {
+      "startMs": 71160,
+      "endMs": 74709
+    },
+    {
+      "startMs": 74709,
+      "endMs": 78661
+    },
+    {
+      "startMs": 78661,
+      "endMs": 82709
+    },
+    {
+      "startMs": 82709,
+      "endMs": 86789
+    },
+    {
+      "startMs": 86789,
+      "endMs": 90734
+    },
+    {
+      "startMs": 90734,
+      "endMs": 94682
+    },
+    {
+      "startMs": 94682,
+      "endMs": 98532
+    },
+    {
+      "startMs": 98532,
+      "endMs": 102335
+    },
+    {
+      "startMs": 102335,
+      "endMs": 106860
+    },
+    {
+      "startMs": 106860,
+      "endMs": 110304
+    },
+    {
+      "startMs": 110304,
+      "endMs": 114837
+    },
+    {
+      "startMs": 114837,
+      "endMs": 122436
+    },
+    {
+      "startMs": 122436,
+      "endMs": 126826
+    },
+    {
+      "startMs": 126826,
+      "endMs": 130221
+    },
+    {
+      "startMs": 130221,
+      "endMs": 134721
+    },
+    {
+      "startMs": 134721,
+      "endMs": 144720
+    }
   ]
 }

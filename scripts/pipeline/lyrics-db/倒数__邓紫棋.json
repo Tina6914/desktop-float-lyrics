@@ -38,5 +38,144 @@
     "有你别无所求了  有你别无所求了",
     "有你别无所求了  有你别无所求了",
     "有你别无所求了"
+  ],
+  "timingSource": "library-lrc-crosscheck",
+  "timingAnchor": {
+    "i": 5,
+    "ms": 39220
+  },
+  "timings": [
+    {
+      "startMs": 12240,
+      "endMs": 17480
+    },
+    {
+      "startMs": 17480,
+      "endMs": 23240
+    },
+    {
+      "startMs": 23240,
+      "endMs": 29580
+    },
+    {
+      "startMs": 29580,
+      "endMs": 35100
+    },
+    {
+      "startMs": 35100,
+      "endMs": 39220
+    },
+    {
+      "startMs": 39220,
+      "endMs": 45150
+    },
+    {
+      "startMs": 45150,
+      "endMs": 50700
+    },
+    {
+      "startMs": 50700,
+      "endMs": 56700
+    },
+    {
+      "startMs": 56700,
+      "endMs": 62440
+    },
+    {
+      "startMs": 62440,
+      "endMs": 70690
+    },
+    {
+      "startMs": 70690,
+      "endMs": 76320
+    },
+    {
+      "startMs": 76320,
+      "endMs": 81750
+    },
+    {
+      "startMs": 81750,
+      "endMs": 88090
+    },
+    {
+      "startMs": 88090,
+      "endMs": 93810
+    },
+    {
+      "startMs": 93810,
+      "endMs": 97720
+    },
+    {
+      "startMs": 97720,
+      "endMs": 103690
+    },
+    {
+      "startMs": 103690,
+      "endMs": 109420
+    },
+    {
+      "startMs": 109420,
+      "endMs": 115060
+    },
+    {
+      "startMs": 115060,
+      "endMs": 121100
+    },
+    {
+      "startMs": 121100,
+      "endMs": 129760
+    },
+    {
+      "startMs": 129760,
+      "endMs": 135440
+    },
+    {
+      "startMs": 135440,
+      "endMs": 141020
+    },
+    {
+      "startMs": 141020,
+      "endMs": 147180
+    },
+    {
+      "startMs": 147180,
+      "endMs": 152350
+    },
+    {
+      "startMs": 152350,
+      "endMs": 156170
+    },
+    {
+      "startMs": 156170,
+      "endMs": 162260
+    },
+    {
+      "startMs": 162260,
+      "endMs": 167840
+    },
+    {
+      "startMs": 167840,
+      "endMs": 173730
+    },
+    {
+      "startMs": 173730,
+      "endMs": 179850
+    },
+    {
+      "startMs": 179850,
+      "endMs": 191120
+    },
+    {
+      "startMs": 191120,
+      "endMs": 202410
+    },
+    {
+      "startMs": 202410,
+      "endMs": 214020
+    },
+    {
+      "startMs": 214020,
+      "endMs": 229333
+    }
   ]
 }

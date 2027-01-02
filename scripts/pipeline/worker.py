@@ -222,11 +222,19 @@ def handle_run(req: dict) -> None:
         timings["separate"] = separation.get("elapsed")
         asr_input = separation["vocalsPath"] or audio_path
 
-        t0 = time.time()
-        cuts_result = call_stage(req_id, "segment", [
+        # v2.3.0：source 回带权威时间轴时落盘并透传给 segment，否则沿用原 VAD 参数
+        segment_args = [
             "--audio", asr_input, "--lines", lines_path,
             "--out", os.path.join(out_dir, "cuts.json"), "--duration-ms", str(duration_ms),
-        ])
+        ]
+        source_timings = source.get("timings") or []
+        timeline_source = "db-timing" if source_timings else "vad-align"
+        if source_timings:
+            timings_path = os.path.join(out_dir, "timings.json")
+            dump_json(timings_path, {"timings": source_timings})
+            segment_args += ["--timings", timings_path]
+        t0 = time.time()
+        cuts_result = call_stage(req_id, "segment", segment_args)
         timings["segment"] = round(time.time() - t0, 1)
         cuts = cuts_result.get("cuts") or []
         if not cuts:
@@ -285,6 +293,8 @@ def handle_run(req: dict) -> None:
             "cuts": cuts,
             "vadSegments": cuts_result.get("vadSegments") or [],
             "align": cuts_result.get("align") or {},
+            "timelineSource": timeline_source,
+            "timingChecks": source.get("timingChecks") or {},
             "asr": {"asrLines": asr_lines, "degraded": asr_degraded, "mode": asr_mode, "model": model_name},
             "finalUnits": final_units,
             "diagnostics": compare_result.get("diagnostics") or [],

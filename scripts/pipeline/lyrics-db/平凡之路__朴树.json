@@ -63,5 +63,244 @@
     "明天已在眼前",
     "风吹过的 路依然远",
     "你的故事讲到了哪"
+  ],
+  "timingSource": "kugou-original-lrc-crosscheck",
+  "timingAnchor": {
+    "i": 5,
+    "ms": 40500
+  },
+  "timings": [
+    {
+      "startMs": 12000,
+      "endMs": 17690
+    },
+    {
+      "startMs": 17690,
+      "endMs": 23400
+    },
+    {
+      "startMs": 23400,
+      "endMs": 29120
+    },
+    {
+      "startMs": 29120,
+      "endMs": 34780
+    },
+    {
+      "startMs": 34780,
+      "endMs": 40500
+    },
+    {
+      "startMs": 40500,
+      "endMs": 46220
+    },
+    {
+      "startMs": 46220,
+      "endMs": 51930
+    },
+    {
+      "startMs": 51930,
+      "endMs": 56340
+    },
+    {
+      "startMs": 56340,
+      "endMs": 59430
+    },
+    {
+      "startMs": 59430,
+      "endMs": 61880
+    },
+    {
+      "startMs": 61880,
+      "endMs": 65140
+    },
+    {
+      "startMs": 65140,
+      "endMs": 67880
+    },
+    {
+      "startMs": 67880,
+      "endMs": 70130
+    },
+    {
+      "startMs": 70130,
+      "endMs": 73720
+    },
+    {
+      "startMs": 73720,
+      "endMs": 76390
+    },
+    {
+      "startMs": 76390,
+      "endMs": 91950
+    },
+    {
+      "startMs": 91950,
+      "endMs": 97690
+    },
+    {
+      "startMs": 97690,
+      "endMs": 103350
+    },
+    {
+      "startMs": 103350,
+      "endMs": 109090
+    },
+    {
+      "startMs": 109090,
+      "endMs": 113350
+    },
+    {
+      "startMs": 113350,
+      "endMs": 116590
+    },
+    {
+      "startMs": 116590,
+      "endMs": 119100
+    },
+    {
+      "startMs": 119100,
+      "endMs": 122290
+    },
+    {
+      "startMs": 122290,
+      "endMs": 125000
+    },
+    {
+      "startMs": 125000,
+      "endMs": 130850
+    },
+    {
+      "startMs": 130850,
+      "endMs": 183280
+    },
+    {
+      "startMs": 183280,
+      "endMs": 186130
+    },
+    {
+      "startMs": 186130,
+      "endMs": 189020
+    },
+    {
+      "startMs": 189020,
+      "endMs": 191900
+    },
+    {
+      "startMs": 191900,
+      "endMs": 194750
+    },
+    {
+      "startMs": 194750,
+      "endMs": 197620
+    },
+    {
+      "startMs": 197620,
+      "endMs": 200440
+    },
+    {
+      "startMs": 200440,
+      "endMs": 203260
+    },
+    {
+      "startMs": 203260,
+      "endMs": 204730
+    },
+    {
+      "startMs": 204730,
+      "endMs": 207980
+    },
+    {
+      "startMs": 207980,
+      "endMs": 210340
+    },
+    {
+      "startMs": 210340,
+      "endMs": 213710
+    },
+    {
+      "startMs": 213710,
+      "endMs": 216160
+    },
+    {
+      "startMs": 216160,
+      "endMs": 218650
+    },
+    {
+      "startMs": 218650,
+      "endMs": 222170
+    },
+    {
+      "startMs": 222170,
+      "endMs": 224970
+    },
+    {
+      "startMs": 224970,
+      "endMs": 227550
+    },
+    {
+      "startMs": 227550,
+      "endMs": 230790
+    },
+    {
+      "startMs": 230790,
+      "endMs": 233270
+    },
+    {
+      "startMs": 233270,
+      "endMs": 236550
+    },
+    {
+      "startMs": 236550,
+      "endMs": 239000
+    },
+    {
+      "startMs": 239000,
+      "endMs": 245110
+    },
+    {
+      "startMs": 245110,
+      "endMs": 250360
+    },
+    {
+      "startMs": 250360,
+      "endMs": 253710
+    },
+    {
+      "startMs": 253710,
+      "endMs": 256070
+    },
+    {
+      "startMs": 256070,
+      "endMs": 259390
+    },
+    {
+      "startMs": 259390,
+      "endMs": 261830
+    },
+    {
+      "startMs": 261830,
+      "endMs": 267980
+    },
+    {
+      "startMs": 267980,
+      "endMs": 274720
+    },
+    {
+      "startMs": 274720,
+      "endMs": 280540
+    },
+    {
+      "startMs": 280540,
+      "endMs": 286240
+    },
+    {
+      "startMs": 286240,
+      "endMs": 291960
+    },
+    {
+      "startMs": 291960,
+      "endMs": 302054
+    }
   ]
 }

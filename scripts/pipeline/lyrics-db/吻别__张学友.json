@@ -48,5 +48,184 @@
     "让风痴笑我不能拒绝",
     "我和你吻别在狂乱的夜",
     "我的心等着迎接伤悲"
+  ],
+  "timingSource": "library-lrc-crosscheck",
+  "timingAnchor": {
+    "i": 5,
+    "ms": 55131
+  },
+  "timings": [
+    {
+      "startMs": 36125,
+      "endMs": 39014
+    },
+    {
+      "startMs": 39014,
+      "endMs": 43984
+    },
+    {
+      "startMs": 43984,
+      "endMs": 47148
+    },
+    {
+      "startMs": 47148,
+      "endMs": 52305
+    },
+    {
+      "startMs": 52305,
+      "endMs": 55131
+    },
+    {
+      "startMs": 55131,
+      "endMs": 60396
+    },
+    {
+      "startMs": 60396,
+      "endMs": 62859
+    },
+    {
+      "startMs": 62859,
+      "endMs": 66518
+    },
+    {
+      "startMs": 66518,
+      "endMs": 70492
+    },
+    {
+      "startMs": 70492,
+      "endMs": 74415
+    },
+    {
+      "startMs": 74415,
+      "endMs": 78355
+    },
+    {
+      "startMs": 78355,
+      "endMs": 82290
+    },
+    {
+      "startMs": 82290,
+      "endMs": 86700
+    },
+    {
+      "startMs": 86700,
+      "endMs": 90660
+    },
+    {
+      "startMs": 90660,
+      "endMs": 94855
+    },
+    {
+      "startMs": 94855,
+      "endMs": 98022
+    },
+    {
+      "startMs": 98022,
+      "endMs": 102676
+    },
+    {
+      "startMs": 102676,
+      "endMs": 105884
+    },
+    {
+      "startMs": 105884,
+      "endMs": 110516
+    },
+    {
+      "startMs": 110516,
+      "endMs": 153872
+    },
+    {
+      "startMs": 153872,
+      "endMs": 156972
+    },
+    {
+      "startMs": 156972,
+      "endMs": 161892
+    },
+    {
+      "startMs": 161892,
+      "endMs": 165039
+    },
+    {
+      "startMs": 165039,
+      "endMs": 170219
+    },
+    {
+      "startMs": 170219,
+      "endMs": 178353
+    },
+    {
+      "startMs": 178353,
+      "endMs": 180805
+    },
+    {
+      "startMs": 180805,
+      "endMs": 184472
+    },
+    {
+      "startMs": 184472,
+      "endMs": 188458
+    },
+    {
+      "startMs": 188458,
+      "endMs": 192359
+    },
+    {
+      "startMs": 192359,
+      "endMs": 196335
+    },
+    {
+      "startMs": 196335,
+      "endMs": 200239
+    },
+    {
+      "startMs": 200239,
+      "endMs": 204644
+    },
+    {
+      "startMs": 204644,
+      "endMs": 208585
+    },
+    {
+      "startMs": 208585,
+      "endMs": 212777
+    },
+    {
+      "startMs": 212777,
+      "endMs": 215988
+    },
+    {
+      "startMs": 215988,
+      "endMs": 220613
+    },
+    {
+      "startMs": 220613,
+      "endMs": 223829
+    },
+    {
+      "startMs": 223829,
+      "endMs": 228470
+    },
+    {
+      "startMs": 228470,
+      "endMs": 235639
+    },
+    {
+      "startMs": 235639,
+      "endMs": 240362
+    },
+    {
+      "startMs": 240362,
+      "endMs": 243526
+    },
+    {
+      "startMs": 243526,
+      "endMs": 248162
+    },
+    {
+      "startMs": 248162,
+      "endMs": 303595
+    }
   ]
 }

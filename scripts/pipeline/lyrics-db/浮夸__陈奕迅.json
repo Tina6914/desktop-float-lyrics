@@ -47,5 +47,180 @@
     "凝视我 别再只看天花",
     "我非你杯茶 也可尽情地喝吧",
     "别遗忘有人在为你声沙"
+  ],
+  "timingSource": "library-lrc-crosscheck",
+  "timingAnchor": {
+    "i": 5,
+    "ms": 53688
+  },
+  "timings": [
+    {
+      "startMs": 3200,
+      "endMs": 36141
+    },
+    {
+      "startMs": 36141,
+      "endMs": 42709
+    },
+    {
+      "startMs": 42709,
+      "endMs": 46880
+    },
+    {
+      "startMs": 46880,
+      "endMs": 49570
+    },
+    {
+      "startMs": 49570,
+      "endMs": 53688
+    },
+    {
+      "startMs": 53688,
+      "endMs": 60303
+    },
+    {
+      "startMs": 60303,
+      "endMs": 63563
+    },
+    {
+      "startMs": 63563,
+      "endMs": 67496
+    },
+    {
+      "startMs": 67496,
+      "endMs": 71979
+    },
+    {
+      "startMs": 71979,
+      "endMs": 79133
+    },
+    {
+      "startMs": 79133,
+      "endMs": 84765
+    },
+    {
+      "startMs": 84765,
+      "endMs": 89851
+    },
+    {
+      "startMs": 89851,
+      "endMs": 93425
+    },
+    {
+      "startMs": 93425,
+      "endMs": 99731
+    },
+    {
+      "startMs": 99731,
+      "endMs": 111447
+    },
+    {
+      "startMs": 111447,
+      "endMs": 118572
+    },
+    {
+      "startMs": 118572,
+      "endMs": 125050
+    },
+    {
+      "startMs": 125050,
+      "endMs": 129261
+    },
+    {
+      "startMs": 129261,
+      "endMs": 131978
+    },
+    {
+      "startMs": 131978,
+      "endMs": 136116
+    },
+    {
+      "startMs": 136116,
+      "endMs": 142716
+    },
+    {
+      "startMs": 142716,
+      "endMs": 145959
+    },
+    {
+      "startMs": 145959,
+      "endMs": 149866
+    },
+    {
+      "startMs": 149866,
+      "endMs": 154335
+    },
+    {
+      "startMs": 154335,
+      "endMs": 161511
+    },
+    {
+      "startMs": 161511,
+      "endMs": 167168
+    },
+    {
+      "startMs": 167168,
+      "endMs": 172543
+    },
+    {
+      "startMs": 172543,
+      "endMs": 175784
+    },
+    {
+      "startMs": 175784,
+      "endMs": 182164
+    },
+    {
+      "startMs": 182164,
+      "endMs": 199665
+    },
+    {
+      "startMs": 199665,
+      "endMs": 206847
+    },
+    {
+      "startMs": 206847,
+      "endMs": 210776
+    },
+    {
+      "startMs": 210776,
+      "endMs": 215207
+    },
+    {
+      "startMs": 215207,
+      "endMs": 222386
+    },
+    {
+      "startMs": 222386,
+      "endMs": 225651
+    },
+    {
+      "startMs": 225651,
+      "endMs": 230102
+    },
+    {
+      "startMs": 230102,
+      "endMs": 236674
+    },
+    {
+      "startMs": 236674,
+      "endMs": 242904
+    },
+    {
+      "startMs": 242904,
+      "endMs": 250417
+    },
+    {
+      "startMs": 250417,
+      "endMs": 258481
+    },
+    {
+      "startMs": 258481,
+      "endMs": 264446
+    },
+    {
+      "startMs": 264446,
+      "endMs": 283520
+    }
   ]
 }

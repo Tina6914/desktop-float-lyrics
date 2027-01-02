@@ -40,5 +40,152 @@
     "你就是星辰大海",
     "我眼中炽热的恒星",
     "长夜里照我前行"
+  ],
+  "timingSource": "library-lrc-crosscheck",
+  "timingAnchor": {
+    "i": 5,
+    "ms": 37732
+  },
+  "timings": [
+    {
+      "startMs": 15579,
+      "endMs": 20899
+    },
+    {
+      "startMs": 20899,
+      "endMs": 26510
+    },
+    {
+      "startMs": 26510,
+      "endMs": 29565
+    },
+    {
+      "startMs": 29565,
+      "endMs": 32182
+    },
+    {
+      "startMs": 32182,
+      "endMs": 37732
+    },
+    {
+      "startMs": 37732,
+      "endMs": 40822
+    },
+    {
+      "startMs": 40822,
+      "endMs": 46389
+    },
+    {
+      "startMs": 46389,
+      "endMs": 49071
+    },
+    {
+      "startMs": 49071,
+      "endMs": 53356
+    },
+    {
+      "startMs": 53356,
+      "endMs": 57473
+    },
+    {
+      "startMs": 57473,
+      "endMs": 60936
+    },
+    {
+      "startMs": 60936,
+      "endMs": 75018
+    },
+    {
+      "startMs": 75018,
+      "endMs": 77839
+    },
+    {
+      "startMs": 77839,
+      "endMs": 80662
+    },
+    {
+      "startMs": 80662,
+      "endMs": 86400
+    },
+    {
+      "startMs": 86400,
+      "endMs": 89358
+    },
+    {
+      "startMs": 89358,
+      "endMs": 94989
+    },
+    {
+      "startMs": 94989,
+      "endMs": 98087
+    },
+    {
+      "startMs": 98087,
+      "endMs": 101635
+    },
+    {
+      "startMs": 101635,
+      "endMs": 105802
+    },
+    {
+      "startMs": 105802,
+      "endMs": 109485
+    },
+    {
+      "startMs": 109485,
+      "endMs": 135098
+    },
+    {
+      "startMs": 135098,
+      "endMs": 140412
+    },
+    {
+      "startMs": 140412,
+      "endMs": 143342
+    },
+    {
+      "startMs": 143342,
+      "endMs": 147409
+    },
+    {
+      "startMs": 147409,
+      "endMs": 151909
+    },
+    {
+      "startMs": 151909,
+      "endMs": 155078
+    },
+    {
+      "startMs": 155078,
+      "endMs": 163573
+    },
+    {
+      "startMs": 163573,
+      "endMs": 166473
+    },
+    {
+      "startMs": 166473,
+      "endMs": 170038
+    },
+    {
+      "startMs": 170038,
+      "endMs": 174789
+    },
+    {
+      "startMs": 174789,
+      "endMs": 177889
+    },
+    {
+      "startMs": 177889,
+      "endMs": 191932
+    },
+    {
+      "startMs": 191932,
+      "endMs": 198352
+    },
+    {
+      "startMs": 198352,
+      "endMs": 207857
+    }
   ]
 }

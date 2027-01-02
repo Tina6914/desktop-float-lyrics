@@ -106,6 +106,47 @@ def version_checks(entry, data, duration_ms, audio_path, ref_lines):
     return True, checks
 
 
+def timing_checks(entry, data, lines, duration_ms, timings):
+    """权威时间轴校验（v2.3.0）。返回 (ok, checks)。
+
+    时间轴不通过时只降级时间轴到 VAD 兜底，**绝不拒绝歌词库文本**
+    （与 version_checks「版本不一致即拒绝固化文本」口径不同）。
+    """
+    checks = {"timingCheck": "skipped"}
+    if not timings:
+        return True, checks
+    checks["timingCheck"] = "checked"
+    checks["timingCount"] = len(timings)
+    if len(timings) != len(lines):
+        checks["timingCheck"] = "degraded"
+        checks["reason"] = "timing-line-count-mismatch"
+        return False, checks
+    prev = -1
+    for i, t in enumerate(timings):
+        a, b = int(t.get("startMs", -1)), int(t.get("endMs", -1))
+        if a <= prev or b <= a:
+            checks["timingCheck"] = "degraded"
+            checks["reason"] = "timing-not-monotonic"
+            return False, checks
+        prev = a
+    if duration_ms and timings[-1]["endMs"] > duration_ms:
+        checks["timingCheck"] = "degraded"
+        checks["reason"] = "timing-exceeds-duration"
+        return False, checks
+    fp = entry.get("audioFingerprint")
+    if fp:
+        checks["timingFingerprintBound"] = True
+    anchor = data.get("timingAnchor") or {}
+    if anchor:
+        i, ms = int(anchor.get("i", -1)), int(anchor.get("ms", 0))
+        if 0 <= i < len(timings) and timings[i]["startMs"] != ms:
+            checks["timingCheck"] = "degraded"
+            checks["reason"] = "timing-anchor-mismatch"
+            return False, checks
+        checks["timingAnchor"] = anchor
+    return True, checks
+
+
 def load_db(db_dir, title, artist, duration_ms):
     """在随包歌词库中按 title/artist/duration 找最佳条目，返回 (entry, data, checks)。
 
@@ -182,7 +223,7 @@ def from_db(db_dir, title, artist, duration_ms, audio_path=""):
     if not ok:
         return {"rejected": True, "checks": checks, "dbFile": entry.get("file", ""),
                 "reason": vc.get("reason", "version-mismatch")}
-    return {
+    result = {
         "refLines": lines,
         "source": "lyrics-db",
         "dbFile": entry.get("file", ""),
@@ -192,6 +233,19 @@ def from_db(db_dir, title, artist, duration_ms, audio_path=""):
         "checks": checks,
         "attempts": [{"source": "lyrics-db", "file": entry.get("file", ""), "accepted": True}],
     }
+    # v2.3.0：可选权威时间轴；校验不通过只清除时间轴并标注降级，文本与 refLines 不变
+    db_timings = data.get("timings") or []
+    tok, tc = timing_checks(entry, data, lines, duration_ms, db_timings)
+    checks.update(tc)
+    if tok and db_timings:
+        result["timings"] = db_timings
+        result["timingChecks"] = tc
+        checks["timelineSource"] = "db-timing"
+    else:
+        checks["timelineSource"] = "vad-align"
+        if not tok:
+            checks["timingDegradeReason"] = tc.get("reason")
+    return result
 
 
 def from_fallback(title, artist, duration_ms):
